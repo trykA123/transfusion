@@ -1,0 +1,1094 @@
+namespace transfusion.port_tests
+
+test "port_detect_languages_and_fail_closed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-detect")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        let c_dir = std.path.join(root, "c_app")
+        let cpp_dir = std.path.join(root, "cpp_app")
+        let rs_dir = std.path.join(root, "rs_app")
+        let go_dir = std.path.join(root, "go_app")
+        let bun_dir = std.path.join(root, "bun_app")
+        let empty_dir = std.path.join(root, "empty_app")
+        std.sys.Fs.make_dir_all(c_dir)?
+        std.sys.Fs.make_dir_all(cpp_dir)?
+        std.sys.Fs.make_dir_all(rs_dir)?
+        std.sys.Fs.make_dir_all(go_dir)?
+        std.sys.Fs.make_dir_all(bun_dir)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        transfusion.util.write_text_file(std.path.join(c_dir, "main.c"), "int main(void){return 0;}\n")?
+        transfusion.util.write_text_file(std.path.join(cpp_dir, "main.cpp"), "int main(){return 0;}\n")?
+        transfusion.util.write_text_file(std.path.join(rs_dir, "Cargo.toml"), "[package]\nname=\"demo\"\n")?
+        transfusion.util.write_text_file(std.path.join(rs_dir, "main.rs"), "fn main(){}\n")?
+        transfusion.util.write_text_file(std.path.join(go_dir, "go.mod"), "module example.invalid/demo\n")?
+        transfusion.util.write_text_file(std.path.join(go_dir, "main.go"), "package main\nfunc main(){}\n")?
+        transfusion.util.write_text_file(std.path.join(bun_dir, "package.json"), "{\"name\":\"demo\"}\n")?
+        transfusion.util.write_text_file(std.path.join(bun_dir, "index.ts"), "console.log(1)\n")?
+        transfusion.util.write_text_file(std.path.join(empty_dir, "README.txt"), "hello\n")?
+
+        assert transfusion.port_detect.detect_lang(c_dir, "auto")? == "c"
+        assert transfusion.port_detect.detect_lang(cpp_dir, "auto")? == "cpp"
+        assert transfusion.port_detect.detect_lang(rs_dir, "auto")? == "rust"
+        assert transfusion.port_detect.detect_lang(go_dir, "auto")? == "go"
+        assert transfusion.port_detect.detect_lang(bun_dir, "auto")? == "bun"
+        assert transfusion.port_detect.detect_lang(std.path.join(go_dir, "main.go"), "auto")? == "go"
+        assert transfusion.port_detect.detect_lang(empty_dir, "rust")? == "rust"
+
+        let unk: Result<str, transfusion.util.MsgError> = try transfusion.port_detect.detect_lang(empty_dir, "auto")
+        assert (unk) is Result.Err(_)
+        assert transfusion.port_detect.normalize_lang("cobol")? == "cobol"
+        let bad_from: Result<str, transfusion.util.MsgError> = try transfusion.port_detect.normalize_lang("bad/lang")
+        assert (bad_from) is Result.Err(_)
+        assert transfusion.port_detect.sanitize_pkg_name("42-Demo.Tool!") == "port_42_demo_tool"
+    }
+}
+
+test "port_caps_validation_and_ceiling_guard" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let ok_caps = transfusion.port_brief.parse_caps(".Fs, Stdio,Env,Fs")?
+        assert ok_caps.len() == 3
+        assert ok_caps[0] == "Fs"
+        assert transfusion.port_brief.parse_caps("none")?.len() == 0
+
+        let bad_net: Result<Vec<str>, transfusion.util.MsgError> = try transfusion.port_brief.parse_caps("Fs,Net")
+        assert (bad_net) is Result.Err(_)
+        let bad_ffi: Result<Vec<str>, transfusion.util.MsgError> = try transfusion.port_brief.parse_caps(".Ffi")
+        assert (bad_ffi) is Result.Err(_)
+        let bad_libc: Result<Vec<str>, transfusion.util.MsgError> = try transfusion.port_brief.parse_caps("Libc")
+        assert (bad_libc) is Result.Err(_)
+        let bad_host: Result<Vec<str>, transfusion.util.MsgError> = try transfusion.port_brief.parse_caps("Host")
+        assert (bad_host) is Result.Err(_)
+
+        let td = std.r#test.TempDir.with_prefix("tf-port-caps")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let allowed: Vec<str> = ["Fs", "Stdio"]
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\", caps: [.Fs, .Stdio], test_caps: [.Fs, .Stdio], grants: [] }\n",
+        )?
+        let pass_r: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (pass_r) is Result.Ok(_)
+
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\", caps: [.Fs, .Stdio, .Net], test_caps: [.Fs, .Stdio], grants: [] }\n",
+        )?
+        let fail_net: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (fail_net) is Result.Err(_)
+
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\", test_caps: [.Fs, .Stdio], grants: [] }\n",
+        )?
+        let fail_omit: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (fail_omit) is Result.Err(_)
+    }
+}
+
+test "port_parse_case_file_strict" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-cases")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let cf = std.path.join(root, "cases.json")
+        transfusion.util.write_text_file(
+            cf,
+            "[{\"name\":\"ok\",\"args\":[\"--sum\"],\"compare_json\":true},[\"--err\"]]\n",
+        )?
+        let cs = transfusion.port_loop.parse_case_file(cf, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })?
+        assert cs.len() == 2
+        assert cs[0].name == "ok"
+        assert cs[0].compare_json
+        assert cs[1].args[0] == "--err"
+        let empty_cf = std.path.join(root, "empty.json")
+        transfusion.util.write_text_file(empty_cf, "[]\n")?
+        let er: Result<Vec<transfusion.port_detect.PortCase>, transfusion.util.MsgError> = try transfusion.port_loop.parse_case_file(empty_cf, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })
+        assert (er) is Result.Err(_)
+    }
+}
+
+test "port_dry_run_scaffolds_package_prompt_and_brief" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-dry")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let src_dir = std.path.join(root, "donor")
+        let out_dir = std.path.join(root, "blood-out")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let c_file = std.path.join(src_dir, "main.c")
+        transfusion.util.write_text_file(c_file, "#include <stdio.h>\nint main(void){printf(\"{\\\"sum\\\":42}\\n\");return 0;}\n")?
+
+        let card_p = std.path.join(root, "dry.svg")
+        let rep_p = std.path.join(root, "dry.json")
+        let opts = transfusion.port_loop.PortOptions {
+            source: src_dir.clone(),
+            out_dir: out_dir.clone(),
+            from_lang: "auto",
+            donor_bin: .None,
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "sum", args: [], compare_json: true, allow_nonzero: false }],
+            max_iters: 4,
+            blood: "blood",
+            pkg_name: .Some("sum_demo"),
+            caps_csv: "Fs,Stdio,Env",
+            card_svg: .Some(card_p.clone()),
+            report_file: .Some(rep_p.clone()),
+            public_mode: true,
+            dry_run: true,
+            timeout_secs: 60,
+        }
+        let rep = transfusion.port_loop.run_port(opts)?
+        assert rep.ok
+        assert rep.status == "dry_run"
+        assert rep.lang == "c"
+        assert rep.iterations_used == 0
+        assert rep.donor_bin_mode == "auto_built"
+        assert transfusion.util.is_regular_nofollow(std.path.join(out_dir, "package.blood"))
+        assert transfusion.util.is_regular_nofollow(std.path.join(out_dir, "main.blood"))
+        let prompt = std.sys.Fs.read_text(std.path.join(out_dir, "PORT_PROMPT.md"))?
+        assert prompt.contains("if x is .Some(v)")
+        assert !prompt.contains("{\"sum\":42}")
+        assert !prompt.contains(root)
+        let brief = std.sys.Fs.read_text(std.path.join(out_dir, "port-brief.json"))?
+        assert brief.contains("\"kind\": \"port_brief\"")
+        assert !brief.contains(root)
+        let src_entries = std.sys.Fs.list(src_dir)?
+        assert src_entries.len() == 1
+        let svg = std.sys.Fs.read_text(card_p)?
+        assert svg.contains("Verified Language Port Card")
+        assert !svg.contains(root)
+        assert !svg.contains("<script")
+    }
+}
+
+test "port_closed_loop_repairs_check_and_ratchet_failures_and_redacts_public" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-e2e")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let src_dir = std.path.join(root, "donor_sum")
+        let out_dir = std.path.join(root, "sum_blood")
+        std.sys.Fs.make_dir_all(src_dir)?
+        transfusion.util.write_text_file(
+            std.path.join(src_dir, "main.c"),
+            "#include <stdio.h>\nint main(void){printf(\"{\\\"sum\\\":42}\\n\");return 0;}\n",
+        )?
+
+        let mock_agent = std.path.join(root, "mock_agent.sh")
+        let script_lines: Vec<str> = [
+            "#!/bin/sh",
+            "set -eu",
+            "if [ \"$$TRANSFUSION_ITER\" = \"1\" ]; then",
+            "  cat > \"$$TRANSFUSION_OUT_DIR/main.blood\" <<'EOF'",
+            "namespace sum_port",
+            "pub fn main() -> u8 {",
+            "    let broken =",
+            "}",
+            "EOF",
+            "elif [ \"$$TRANSFUSION_ITER\" = \"2\" ]; then",
+            "  grep -Fq '[check]' \"$$TRANSFUSION_FEEDBACK_FILE\"",
+            "  cat > \"$$TRANSFUSION_OUT_DIR/main.blood\" <<'EOF'",
+            "namespace sum_port",
+            "pub fn calc() -> u64 { 99 }",
+            "pub fn main() -> u8 {",
+            "    provide { std.sys.SystemStdio } {",
+            "        let payload = \"{\\\"sum\\\":$${calc()}}\\n\"",
+            "        let res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of())",
+            "        match res { Result.Ok(_) => 0, Result.Err(_) => 1 }",
+            "    }",
+            "}",
+            "test \"sum_port_calc\" { assert calc() == 99 }",
+            "EOF",
+            "elif [ \"$$TRANSFUSION_ITER\" = \"3\" ]; then",
+            "  grep -Fq '[ratchet]' \"$$TRANSFUSION_FEEDBACK_FILE\"",
+            "  cat > \"$$TRANSFUSION_OUT_DIR/main.blood\" <<'EOF'",
+            "namespace sum_port",
+            "pub fn calc() -> u64 { 42 }",
+            "pub fn main() -> u8 {",
+            "    provide { std.sys.SystemStdio } {",
+            "        let payload = \"{\\\"sum\\\":$${calc()}}\\n\"",
+            "        let res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of())",
+            "        match res { Result.Ok(_) => 0, Result.Err(_) => 1 }",
+            "    }",
+            "}",
+            "test \"sum_port_calc\" { assert calc() == 42 }",
+            "EOF",
+            "else",
+            "  exit 1",
+            "fi",
+            "",
+        ]
+        let script = std.text.join(script_lines, "\n")
+        transfusion.util.write_atomic_mode(mock_agent, std.bytes.of_str(script).view_of(), .Some(493u32))?
+
+        let card_p = std.path.join(root, "port-card.svg")
+        let rep_p = std.path.join(root, "port-report.json")
+        let opts = transfusion.port_loop.PortOptions {
+            source: src_dir.clone(),
+            out_dir: out_dir.clone(),
+            from_lang: "c",
+            donor_bin: .None,
+            case_file: .None,
+            agent_cmd: .Some(mock_agent),
+            cases: [transfusion.port_detect.PortCase { name: "sum", args: [], compare_json: true, allow_nonzero: false }],
+            max_iters: 5,
+            blood: "blood",
+            pkg_name: .Some("sum_port"),
+            caps_csv: "Stdio",
+            card_svg: .Some(card_p.clone()),
+            report_file: .Some(rep_p.clone()),
+            public_mode: true,
+            dry_run: false,
+            timeout_secs: 120,
+        }
+        let rep = transfusion.port_loop.run_port(opts)?
+        assert rep.ok
+        assert rep.status == "ported"
+        assert rep.iterations_used == 3
+        assert rep.caps_verified
+        assert rep.last_feedback_summary == .None
+        assert rep.failures.len() == 0
+        assert rep.check_ok == .Some(true)
+        assert rep.lint_ok == .Some(true)
+        assert rep.lint_errors == 0
+        assert rep.lint_warnings == 0
+        assert rep.tests_ok == .Some(true)
+        assert rep.build_ok == .Some(true)
+        assert rep.parity_ok == .Some(true)
+        assert rep.exact_bytes_match
+        assert rep.stderr_match == .Some(true)
+        assert rep.cases_passed == 1
+        assert rep.cases_total == 1
+
+        let rep_json = std.sys.Fs.read_text(rep_p)?
+        assert rep_json.contains("\"status\": \"ported\"")
+        assert rep_json.contains("\"source_name\": \"donor\"")
+        assert rep_json.contains("\"pkg_name\": \"ported_app\"")
+        assert rep_json.contains("\"parity_ok\": true")
+        assert rep_json.contains("\"out_dir\": null")
+        assert rep_json.contains("\"blood_bin\": null")
+        assert !rep_json.contains("sum_port")
+        assert !rep_json.contains("donor_sum")
+        assert !rep_json.contains(root)
+        assert !rep_json.contains("/home/")
+        assert !rep_json.contains("/mnt/")
+
+        let svg = std.sys.Fs.read_text(card_p)?
+        assert svg.contains("Verified Language Port Card")
+        assert svg.contains("C -&gt; Blood")
+        assert svg.contains("donor -&gt; ported_app")
+        assert svg.contains("BYTE-IDENTICAL")
+        assert svg.contains("3 / 5")
+        assert svg.contains("ZERO FFI")
+        assert !svg.contains("sum_port")
+        assert !svg.contains(root)
+        assert !svg.contains("/home/")
+        assert !svg.contains("/mnt/")
+        assert !svg.contains("<script")
+    }
+}
+
+test "port_manifest_rejects_dup_caps_deps_and_escaping_src" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-dup")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let allowed: Vec<str> = ["Fs", "Stdio"]
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\", caps: [.Fs, .Stdio], caps: [.Net], test_caps: [.Fs, .Stdio], grants: [] }\n",
+        )?
+        let dup_r: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (dup_r) is Result.Err(_)
+
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \"../escape\", entry: \"p.main\", caps: [.Fs, .Stdio], test_caps: [.Fs, .Stdio], grants: [] }\n",
+        )?
+        let esc_r: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (esc_r) is Result.Err(_)
+
+        transfusion.util.write_text_file(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"p\", version: \"0.1.0\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\", caps: [.Fs, .Stdio], test_caps: [.Fs, .Stdio], deps: [Dep { name: \"x\", source: .Blood }], grants: [] }\n",
+        )?
+        let dep_r: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(root, "p", allowed.view_of(), "0.0.30")
+        assert (dep_r) is Result.Err(_)
+    }
+}
+
+test "port_rejects_overlap_alias_and_unknown_case_key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-alias")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let src_dir = std.path.join(root, "src")
+        let out_dir = std.path.join(root, "out")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let fake_blood = std.path.join(root, "blood-bin")
+        let fake_donor = std.path.join(root, "donor-bin")
+        let fake_cases = std.path.join(root, "cases.json")
+        let inp = transfusion.port_exec.ProtectedInputs { blood_bin: fake_blood.clone(), donor_bin: .Some(fake_donor.clone()), case_file: .Some(fake_cases.clone()) }
+        let nested: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, std.path.join(src_dir, "sub"), "demo", inp, .None, .None)
+        assert (nested) is Result.Err(_)
+        let same_art: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .Some(std.path.join(root, "x")), .Some(std.path.join(root, "x")))
+        assert (same_art) is Result.Err(_)
+        let collide: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .Some(std.path.join(out_dir, "package.blood")), .None)
+        assert (collide) is Result.Err(_)
+        let collide_bin: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .None, .Some(std.path.join(std.path.join(out_dir, "target"), "demo")))
+        assert (collide_bin) is Result.Err(_)
+        let collide_donor: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .Some(std.path.join(src_dir, "card.svg")), .None)
+        assert (collide_donor) is Result.Err(_)
+        let collide_blood: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .Some(std.path.join(out_dir, "helper.blood")), .None)
+        assert (collide_blood) is Result.Err(_)
+        let collide_blood_bin: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .None, .Some(fake_blood))
+        assert (collide_blood_bin) is Result.Err(_)
+        let collide_donor_bin: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .Some(fake_donor), .None)
+        assert (collide_donor_bin) is Result.Err(_)
+        let collide_case_file: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(src_dir, false, out_dir, "demo", inp, .None, .Some(fake_cases))
+        assert (collide_case_file) is Result.Err(_)
+
+        let bad_cf = std.path.join(root, "bad_cases.json")
+        transfusion.util.write_text_file(bad_cf, "[{\"args\":[\"--a\"],\"extra\":true}]\n")?
+        let br: Result<Vec<transfusion.port_detect.PortCase>, transfusion.util.MsgError> = try transfusion.port_loop.parse_case_file(bad_cf, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })
+        assert (br) is Result.Err(_)
+    }
+}
+
+test "port_raw_bytes_and_test_json_reject_lossy_and_zero_tests" {
+    let raw_a: Vec<u8> = [255u8, 65u8]
+    let raw_b: Vec<u8> = [254u8, 65u8]
+    assert !transfusion.port_exec.bytes_eq(raw_a.view_of(), raw_b.view_of())
+    assert (transfusion.port_exec.strict_utf8_bytes(raw_a.view_of())) is .None
+    assert (transfusion.port_loop.evaluate_test_json("{\"ok\":true,\"exit_code\":0,\"passed\":0,\"failed\":0,\"refused\":0}", "", .Some(0))) is Result.Err(_)
+    assert (transfusion.port_loop.evaluate_test_json("{\"ok\":true,\"exit_code\":0,\"passed\":2}", "", .Some(0))) is Result.Err(_)
+    assert (transfusion.port_loop.evaluate_test_json("{\"ok\":true,\"exit_code\":0,\"passed\":2,\"failed\":\"0\",\"refused\":0}", "", .Some(0))) is Result.Err(_)
+    assert (transfusion.port_loop.evaluate_test_json("{\"ok\":true,\"exit_code\":0,\"passed\":2,\"failed\":0,\"refused\":0}", "", .Some(0))) is Result.Ok(2)
+    assert transfusion.port_exec.parse_blood_banner_semver("blood 0.0.30 (abc123)\n") == .Some("0.0.30")
+    assert transfusion.port_exec.parse_blood_banner_semver("blood 0.0.30") == .Some("0.0.30")
+    assert transfusion.port_exec.parse_blood_banner_semver("blood 0.0.35 (abc123)") == .Some("0.0.35")
+    assert transfusion.port_exec.parse_blood_banner_semver("blood 0.1.0 (abc123)") == .Some("0.1.0")
+    assert (transfusion.port_exec.parse_blood_banner_semver("blood 0.0.30-dev")) is .None
+    assert (transfusion.port_exec.parse_blood_banner_semver("notblood 0.0.30")) is .None
+}
+
+test "port_go_snapshot_preserves_embedded_dist_assets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-go-embed")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let go_dir = std.path.join(root, "go_embed_demo")
+        let dist_dir = std.path.join(go_dir, "dist")
+        let out_dir = std.path.join(root, "out")
+        std.sys.Fs.make_dir_all(dist_dir)?
+        transfusion.util.write_text_file(std.path.join(go_dir, "go.mod"), "module example.invalid/embeddemo\n\ngo 1.22\n")?
+        transfusion.util.write_text_file(std.path.join(dist_dir, "msg.txt"), "embedded-ok\n")?
+        transfusion.util.write_text_file(
+            std.path.join(go_dir, "main.go"),
+            "package main\n\nimport (\n\t_ \"embed\"\n\t\"fmt\"\n)\n\n//go:embed dist/msg.txt\nvar msg string\n\nfunc main() { fmt.Print(msg) }\n",
+        )?
+        let opts = transfusion.port_loop.PortOptions {
+            source: go_dir.clone(),
+            out_dir: out_dir.clone(),
+            from_lang: "go",
+            donor_bin: .None,
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "embed", args: [], compare_json: false, allow_nonzero: false }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("embed_demo"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 90,
+        }
+        let rep = transfusion.port_loop.run_port(opts)?
+        assert rep.ok
+        assert rep.status == "dry_run"
+        assert rep.lang == "go"
+        let prompt = std.sys.Fs.read_text(std.path.join(out_dir, "PORT_PROMPT.md"))?
+        assert prompt.contains("embedded-ok")
+
+        let cargo_src = std.path.join(root, "cargo_demo")
+        let cargo_tgt = std.path.join(cargo_src, "target")
+        let cargo_dst = std.path.join(root, "cargo_snap")
+        std.sys.Fs.make_dir_all(cargo_tgt)?
+        transfusion.util.write_text_file(std.path.join(cargo_src, "Cargo.toml"), "[package]\nname=\"d\"\n")?
+        transfusion.util.write_text_file(std.path.join(cargo_tgt, "artifact.bin"), "stale-build-output")?
+        let vis: u64 = 0
+        transfusion.port_exec.copy_dir_snapshot(cargo_src, cargo_dst, 0, mut vis, .CargoSource)?
+        assert transfusion.util.is_regular_nofollow(std.path.join(cargo_dst, "Cargo.toml"))
+        assert !transfusion.util.is_regular_nofollow(std.path.join(std.path.join(cargo_dst, "target"), "artifact.bin"))
+    }
+}
+
+
+test "port_v13_multi_language_adapters_shebangs_and_custom_from" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-v13-lang")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // Multi-language directory detection across compiled and interpreted adapters.
+        let py_dir = std.path.join(root, "py_app")
+        let node_dir = std.path.join(root, "node_app")
+        let bun_dir = std.path.join(root, "bun_app")
+        let zig_dir = std.path.join(root, "zig_app")
+        let lua_dir = std.path.join(root, "lua_app")
+        let sh_dir = std.path.join(root, "sh_app")
+        let bash_dir = std.path.join(root, "bash_app")
+        let java_dir = std.path.join(root, "java_app")
+        let swift_dir = std.path.join(root, "swift_app")
+        let cs_dir = std.path.join(root, "cs_app")
+        let rb_dir = std.path.join(root, "rb_app")
+        let pl_dir = std.path.join(root, "pl_app")
+        let php_dir = std.path.join(root, "php_app")
+        for d in [py_dir.clone(), node_dir.clone(), bun_dir.clone(), zig_dir.clone(), lua_dir.clone(), sh_dir.clone(), bash_dir.clone(), java_dir.clone(), swift_dir.clone(), cs_dir.clone(), rb_dir.clone(), pl_dir.clone(), php_dir.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        transfusion.util.write_text_file(std.path.join(py_dir, "pyproject.toml"), "[project]\nname='p'\n")?
+        transfusion.util.write_text_file(std.path.join(py_dir, "main.py"), "print('ok')\n")?
+        transfusion.util.write_text_file(std.path.join(node_dir, "package.json"), "{\"name\":\"n\"}\n")?
+        transfusion.util.write_text_file(std.path.join(node_dir, "index.js"), "console.log('ok')\n")?
+        transfusion.util.write_text_file(std.path.join(bun_dir, "bun.lock"), "")?
+        transfusion.util.write_text_file(std.path.join(bun_dir, "index.ts"), "console.log('ok')\n")?
+        transfusion.util.write_text_file(std.path.join(zig_dir, "build.zig"), "const std = @import(\"std\");\n")?
+        transfusion.util.write_text_file(std.path.join(lua_dir, "main.lua"), "print('ok')\n")?
+        transfusion.util.write_text_file(std.path.join(sh_dir, "main.sh"), "echo ok\n")?
+        transfusion.util.write_text_file(std.path.join(bash_dir, "main.bash"), "echo ok\n")?
+        transfusion.util.write_text_file(std.path.join(java_dir, "pom.xml"), "<project/>\n")?
+        transfusion.util.write_text_file(std.path.join(swift_dir, "Package.swift"), "// swift\n")?
+        transfusion.util.write_text_file(std.path.join(cs_dir, "App.csproj"), "<Project/>\n")?
+        transfusion.util.write_text_file(std.path.join(rb_dir, "Gemfile"), "source 'https://example.invalid'\n")?
+        transfusion.util.write_text_file(std.path.join(pl_dir, "main.pl"), "print 1;\n")?
+        transfusion.util.write_text_file(std.path.join(php_dir, "composer.json"), "{}\n")?
+
+        assert transfusion.port_detect.detect_lang(py_dir, "auto")? == "python"
+        assert transfusion.port_detect.detect_lang(node_dir, "auto")? == "node"
+        assert transfusion.port_detect.detect_lang(bun_dir, "auto")? == "bun"
+        assert transfusion.port_detect.detect_lang(zig_dir, "auto")? == "zig"
+        assert transfusion.port_detect.detect_lang(lua_dir, "auto")? == "lua"
+        assert transfusion.port_detect.detect_lang(sh_dir, "auto")? == "sh"
+        assert transfusion.port_detect.detect_lang(bash_dir, "auto")? == "bash"
+        assert transfusion.port_detect.detect_lang(java_dir, "auto")? == "java"
+        assert transfusion.port_detect.detect_lang(swift_dir, "auto")? == "swift"
+        assert transfusion.port_detect.detect_lang(cs_dir, "auto")? == "csharp"
+        assert transfusion.port_detect.detect_lang(rb_dir, "auto")? == "ruby"
+        assert transfusion.port_detect.detect_lang(pl_dir, "auto")? == "perl"
+        assert transfusion.port_detect.detect_lang(php_dir, "auto")? == "php"
+
+        // Extensionless single-file shebang auto-detection.
+        let sb_py = std.path.join(root, "tool_py")
+        let sb_sh = std.path.join(root, "tool_sh")
+        let sb_bash = std.path.join(root, "tool_bash")
+        let sb_node = std.path.join(root, "tool_node")
+        let sb_lua = std.path.join(root, "tool_lua")
+        let sb_py_ver = std.path.join(root, "tool_py312")
+        transfusion.util.write_text_file(sb_py, "#!/usr/bin/env python3\nprint(1)\n")?
+        transfusion.util.write_text_file(sb_sh, "#!/bin/sh\necho hi\n")?
+        transfusion.util.write_text_file(sb_bash, "#!/usr/bin/env bash\necho hi\n")?
+        transfusion.util.write_text_file(sb_node, "#!/usr/bin/env node\nconsole.log(1)\n")?
+        transfusion.util.write_text_file(sb_lua, "#!/usr/bin/env lua5.4\nprint(1)\n")?
+        transfusion.util.write_text_file(sb_py_ver, "#!/usr/bin/env -S python3.12 -u\nprint(1)\n")?
+        assert transfusion.port_detect.detect_lang(sb_py, "auto")? == "python"
+        assert transfusion.port_detect.detect_lang(sb_sh, "auto")? == "sh"
+        assert transfusion.port_detect.detect_lang(sb_bash, "auto")? == "bash"
+        assert transfusion.port_detect.detect_lang(sb_node, "auto")? == "node"
+        assert transfusion.port_detect.detect_lang(sb_lua, "auto")? == "lua"
+        assert transfusion.port_detect.detect_lang(sb_py_ver, "auto")? == "python"
+
+        // Any valid custom --from label is accepted; invalid labels fail.
+        assert transfusion.port_detect.normalize_lang("haskell")? == "haskell"
+        assert transfusion.port_detect.normalize_lang("c++")? == "cpp"
+        assert transfusion.port_detect.normalize_lang("py")? == "python"
+        assert transfusion.port_detect.normalize_lang("js")? == "node"
+        assert (try transfusion.port_detect.normalize_lang("")) is Result.Err(_)
+        assert (try transfusion.port_detect.normalize_lang("bad label")) is Result.Err(_)
+
+        // Quote-aware argv splitting and env merging.
+        let argv = transfusion.port_exec.split_command_argv("python3 'my script.py' --flag \"hello world\" a\\ b")?
+        assert argv.len() == 5
+        assert argv[0] == "python3"
+        assert argv[1] == "my script.py"
+        assert argv[3] == "hello world"
+        assert argv[4] == "a b"
+        assert (try transfusion.port_exec.split_command_argv("python3 'unclosed")) is Result.Err(_)
+        assert (try transfusion.port_exec.split_command_argv("   ")) is Result.Err(_)
+
+        let merged = transfusion.port_exec.merge_envp(["LC_ALL=C", "MODE=old"], ["MODE=new", "EXTRA=42"])?
+        assert merged.len() == 3
+        assert merged[1] == "MODE=new"
+        assert merged[2] == "EXTRA=42"
+        assert (try transfusion.port_exec.merge_envp(["LC_ALL=C"], ["BAD=1=2"])) is Result.Ok(_)
+        assert (try transfusion.port_exec.merge_envp(["LC_ALL=C"], ["NO_EQUALS"])) is Result.Err(_)
+    }
+}
+
+test "port_v13_interpreted_sh_python_custom_cmd_build_cmd_and_rust_no_lock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-v13-run")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. Extensionless shebang POSIX sh donor with stdin + env + stderr (zero compilation!).
+        let sh_script = std.path.join(root, "upper_tool")
+        transfusion.util.write_text_file(
+            sh_script,
+            "#!/bin/sh\nset -eu\nprintf '%s:%s\\n' \"$${TAG:-none}\" \"$$(cat)\"\nprintf 'warn:%s\\n' \"$${TAG:-none}\" >&2\n",
+        )?
+        let sh_out = std.path.join(root, "sh_blood")
+        let sh_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: sh_script.clone(),
+            out_dir: sh_out.clone(),
+            from_lang: "auto",
+            donor_bin: .None,
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase {
+                name: "pipe",
+                args: [],
+                stdin_bytes: std.bytes.of_str("hello-stdin"),
+                env_vars: ["TAG=v13"],
+                check_stderr: true,
+            }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("sh_demo"),
+            caps_csv: "Stdio,Env",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert sh_rep.ok
+        assert sh_rep.lang == "sh"
+        assert sh_rep.donor_bin_mode == "interpreted"
+        let sh_prompt = std.sys.Fs.read_text(std.path.join(sh_out, "PORT_PROMPT.md"))?
+        assert sh_prompt.contains("v13:hello-stdin")
+        assert sh_prompt.contains("warn:v13")
+        assert sh_prompt.contains("TAG=v13")
+        let sh_brief = std.sys.Fs.read_text(std.path.join(sh_out, "port-brief.json"))?
+        assert sh_brief.contains("\"stdin_bytes\": 11")
+        assert sh_brief.contains("\"check_stderr\": true")
+
+        // 2. Custom --from label + --donor-cmd (never rejected as unknown language).
+        let custom_dir = std.path.join(root, "custom_awk")
+        let custom_out = std.path.join(root, "custom_blood")
+        std.sys.Fs.make_dir_all(custom_dir)?
+        transfusion.util.write_text_file(std.path.join(custom_dir, "prog.custom"), "custom-source-spec\n")?
+        let c_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: custom_dir.clone(),
+            out_dir: custom_out.clone(),
+            from_lang: "mylang",
+            donor_bin: .None,
+            donor_cmd: .Some("sh -c 'printf \"custom:%s\\n\" \"$$1\"' _"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "arg1", args: ["ok42"] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("custom_demo"),
+            caps_csv: "Stdio,Env",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert c_rep.ok
+        assert c_rep.lang == "mylang"
+        assert c_rep.donor_bin_mode == "custom_cmd"
+        let c_prompt = std.sys.Fs.read_text(std.path.join(custom_out, "PORT_PROMPT.md"))?
+        assert c_prompt.contains("custom:ok42")
+
+        // 3. Custom --build-cmd runs in isolated 0700 scratch snapshot without mutating donor repo.
+        let mk_dir = std.path.join(root, "mk_c_app")
+        let mk_out = std.path.join(root, "mk_blood")
+        std.sys.Fs.make_dir_all(mk_dir)?
+        transfusion.util.write_text_file(std.path.join(mk_dir, "app.c"), "#include <stdio.h>\nint main(void){printf(\"built-ok\\n\");return 0;}\n")?
+        let mk_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: mk_dir.clone(),
+            out_dir: mk_out.clone(),
+            from_lang: "c",
+            donor_bin: .None,
+            build_cmd: .Some("gcc -O2 app.c -o \"$$TRANSFUSION_OUT_BIN\" && touch local_build_artifact"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "run", args: [] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("mk_demo"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert mk_rep.ok
+        assert mk_rep.donor_bin_mode == "build_cmd"
+        // Original donor dir must NOT have local_build_artifact!
+        assert !transfusion.util.path_exists(std.path.join(mk_dir, "local_build_artifact"))
+
+        // 4. Python interpreted donor (if python3 is installed on host).
+        if (transfusion.port_exec.resolve_executable_on_path("python3")) is .Some(_) {
+            let py_dir = std.path.join(root, "py_donor")
+            let py_out = std.path.join(root, "py_blood")
+            std.sys.Fs.make_dir_all(py_dir)?
+            transfusion.util.write_text_file(
+                std.path.join(py_dir, "main.py"),
+                "import sys, os, json\ndata = sys.stdin.read().strip()\nprint(json.dumps({'tag': os.environ.get('PY_TAG', ''), 'data': data}))\n",
+            )?
+            let py_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+                source: py_dir.clone(),
+                out_dir: py_out.clone(),
+                from_lang: "auto",
+                donor_bin: .None,
+                case_file: .None,
+                agent_cmd: .None,
+                cases: [transfusion.port_detect.PortCase {
+                    name: "py_json",
+                    args: [],
+                    compare_json: true,
+                    stdin_bytes: std.bytes.of_str("world\n"),
+                    env_vars: ["PY_TAG=hi"],
+                }],
+                max_iters: 2,
+                blood: "blood",
+                pkg_name: .Some("py_demo"),
+                caps_csv: "Stdio,Env",
+                card_svg: .None,
+                report_file: .None,
+                public_mode: false,
+                dry_run: true,
+                timeout_secs: 60,
+            })?
+            assert py_rep.ok
+            assert py_rep.lang == "python"
+            assert py_rep.donor_bin_mode == "interpreted"
+            let py_prompt = std.sys.Fs.read_text(std.path.join(py_out, "PORT_PROMPT.md"))?
+            assert py_prompt.contains("\"tag\": \"hi\"")
+            assert py_prompt.contains("\"data\": \"world\"")
+        }
+
+        // 5. Rust Cargo project WITHOUT Cargo.lock builds cleanly in isolated snapshot.
+        if (transfusion.port_exec.resolve_executable_on_path("cargo")) is .Some(_) {
+            let rs_dir = std.path.join(root, "rs_nolock")
+            let rs_src = std.path.join(rs_dir, "src")
+            let rs_out = std.path.join(root, "rs_blood")
+            std.sys.Fs.make_dir_all(rs_src)?
+            transfusion.util.write_text_file(std.path.join(rs_dir, "Cargo.toml"), "[package]\nname = \"nolock_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+            transfusion.util.write_text_file(std.path.join(rs_src, "main.rs"), "fn main() { println!(\"rust-nolock-ok\"); }\n")?
+            let rs_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+                source: rs_dir.clone(),
+                out_dir: rs_out.clone(),
+                from_lang: "auto",
+                donor_bin: .None,
+                case_file: .None,
+                agent_cmd: .None,
+                cases: [transfusion.port_detect.PortCase { name: "ok", args: [] }],
+                max_iters: 2,
+                blood: "blood",
+                pkg_name: .Some("rs_nolock_blood"),
+                caps_csv: "Stdio",
+                card_svg: .None,
+                report_file: .None,
+                public_mode: false,
+                dry_run: true,
+                timeout_secs: 90,
+            })?
+            assert rs_rep.ok
+            assert rs_rep.lang == "rust"
+            assert !transfusion.util.path_exists(std.path.join(rs_dir, "Cargo.lock"))
+        }
+    }
+}
+
+test "port_v13_stdin_env_check_stderr_parity_large_pipe_and_case_file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-v13-io")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. Large 128 KB bidirectional stdin/stdout pipe proves zero deadlock beyond 64 KB pipe buffer!
+        let big = std.bytes.Bytes.with_capacity(131_072)
+        for _ in 0u64..2_048u64 {
+            big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n")
+        }
+        let big_vec = std.bytes.Bytes.into_vec(move big)
+        let cat_res = transfusion.port_exec.run_command_raw_env_stdin(
+            "/bin/sh", ["-c", "cat"], "", 10_000_000_000, [], transfusion.util.MAX_CAPTURE_BYTES, big_vec.view_of(),
+        )?
+        assert !cat_res.timed_out
+        assert cat_res.exit_code == .Some(0)
+        assert transfusion.port_exec.bytes_eq(cat_res.stdout.view_of(), big_vec.view_of())
+
+        // 2. Extended --case-file parsing: stdin, stdin_file, env array & map, check_stderr.
+        let stdin_f = std.path.join(root, "in.txt")
+        transfusion.util.write_text_file(stdin_f, "from-file")?
+        let cf = std.path.join(root, "v13_cases.json")
+        transfusion.util.write_text_file(
+            cf,
+            "[\n  {\"name\":\"c1\",\"args\":[],\"stdin\":\"inline-in\",\"env\":[\"K=V1\"],\"check_stderr\":true},\n  {\"name\":\"c2\",\"args\":[],\"stdin_file\":\"in.txt\",\"env\":{\"K\":\"V2\"},\"check_stderr\":false}\n]\n",
+        )?
+        let parsed = transfusion.port_loop.parse_case_file(cf, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })?
+        assert parsed.len() == 2
+        assert transfusion.port_exec.strict_utf8_bytes(parsed[0].stdin_bytes.view_of()) == .Some("inline-in")
+        assert parsed[0].env_vars.len() == 1 && parsed[0].env_vars[0] == "K=V1"
+        assert parsed[0].check_stderr
+        assert transfusion.port_exec.strict_utf8_bytes(parsed[1].stdin_bytes.view_of()) == .Some("from-file")
+        assert parsed[1].env_vars.len() == 1 && parsed[1].env_vars[0] == "K=V2"
+        assert !parsed[1].check_stderr
+
+        // Reject both stdin and stdin_file on same case.
+        let bad_cf = std.path.join(root, "bad_both.json")
+        transfusion.util.write_text_file(bad_cf, "[{\"name\":\"x\",\"args\":[],\"stdin\":\"a\",\"stdin_file\":\"in.txt\"}]\n")?
+        assert (try transfusion.port_loop.parse_case_file(bad_cf, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })) is Result.Err(_)
+
+        // 3. Closed-loop parity test verifying stdin + env + check_stderr mismatch rejection & repair!
+        let donor_sh = std.path.join(root, "echo_env.sh")
+        transfusion.util.write_text_file(
+            donor_sh,
+            "#!/bin/sh\nset -eu\nprintf '%s:%s\\n' \"$${K:-none}\" \"$$(cat)\"\nprintf 'err:%s\\n' \"$${K:-none}\" >&2\n",
+        )?
+        let out_dir = std.path.join(root, "io_blood")
+        let agent = std.path.join(root, "io_agent.sh")
+        let agent_lines: Vec<str> = [
+            "#!/bin/sh",
+            "set -eu",
+            "if [ \"$$TRANSFUSION_ITER\" = \"1\" ]; then",
+            "  cat > \"$$TRANSFUSION_OUT_DIR/main.blood\" <<'EOF'",
+            "namespace io_port",
+            "pub fn main() -> u8 {",
+            "    provide { std.sys.SystemStdio, std.sys.SystemEnv } {",
+            "        let k = std.sys.Env.var(\"K\") ?? \"none\"",
+            "        let raw_r: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(1048576)",
+            "        let raw = match move raw_r { Result.Ok(b) => b, Result.Err(_) => return 1 }",
+            "        let txt = std.bytes.Bytes.into_str_lossy(move raw)",
+            "        let out = \"$${k}:$${txt}\\n\"",
+            "        let wr: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())",
+            "        std.sys.Stdio.eprintln(\"WRONG-STDERR\")",
+            "        match wr { Result.Ok(_) => 0, Result.Err(_) => 1 }",
+            "    }",
+            "}",
+            "test \"io_port_smoke\" { assert true }",
+            "EOF",
+            "else",
+            "  grep -Fq 'stderr byte mismatch' \"$$TRANSFUSION_FEEDBACK_FILE\"",
+            "  cat > \"$$TRANSFUSION_OUT_DIR/main.blood\" <<'EOF'",
+            "namespace io_port",
+            "pub fn main() -> u8 {",
+            "    provide { std.sys.SystemStdio, std.sys.SystemEnv } {",
+            "        let k = std.sys.Env.var(\"K\") ?? \"none\"",
+            "        let raw_r: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(1048576)",
+            "        let raw = match move raw_r { Result.Ok(b) => b, Result.Err(_) => return 1 }",
+            "        let txt = std.bytes.Bytes.into_str_lossy(move raw)",
+            "        let out = \"$${k}:$${txt}\\n\"",
+            "        let wr: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())",
+            "        std.sys.Stdio.eprintln(\"err:$${k}\")",
+            "        match wr { Result.Ok(_) => 0, Result.Err(_) => 1 }",
+            "    }",
+            "}",
+            "test \"io_port_smoke\" { assert true }",
+            "EOF",
+            "fi",
+            "",
+        ]
+        transfusion.util.write_atomic_mode(agent, std.bytes.of_str(std.text.join(agent_lines, "\n")).view_of(), .Some(493u32))?
+        let e2e_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: donor_sh,
+            out_dir,
+            from_lang: "sh",
+            donor_bin: .None,
+            case_file: .Some(cf),
+            agent_cmd: .Some(agent),
+            cases: parsed,
+            max_iters: 3,
+            blood: "blood",
+            pkg_name: .Some("io_port"),
+            caps_csv: "Stdio,Env",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: false,
+            timeout_secs: 120,
+        })?
+        assert e2e_rep.ok
+        assert e2e_rep.iterations_used == 2
+        assert e2e_rep.cases_passed == 2
+        assert e2e_rep.stderr_match == .Some(true)
+
+        // 4. Ratchet also pipes stdin_bytes cleanly to both old-bin and new-bin.
+        let r_bin = std.path.join(root, "r_cat.sh")
+        transfusion.util.write_atomic_mode(r_bin, std.bytes.of_str("#!/bin/sh\ncat\n").view_of(), .Some(493u32))?
+        let r_rep = transfusion.ratchet.run_ratchet(transfusion.ratchet.RatchetConfig {
+            old_bin: r_bin.clone(),
+            new_bin: r_bin,
+            args: [],
+            runs: 2,
+            max_regression_pct: 500.0,
+            max_size_growth_pct: 100.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 15,
+            allow_nonzero: false,
+            abs_noise_floor_us: 100_000,
+            stdin_bytes: std.bytes.of_str("ratchet-stdin-ok\n"),
+        })?
+        assert r_rep.ok
+        assert r_rep.parity_ok
+    }
+}
+
+
+test "port_v13_r1_security_and_edge_fixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-port-r1")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // P1-1 + R2-1: Broad runtime/loader/shell env keys rejected (case-insensitive); safe app env keys allowed.
+        let bad_envs: Vec<str> = [
+            "BASH_ENV=/tmp/pwn.sh", "bash_env=/tmp/pwn.sh", "LD_PRELOAD=/tmp/x.so",
+            "DYLD_INSERT_LIBRARIES=/tmp/x.dylib", "PATH=/tmp", "ENV=/tmp/rc",
+            "IFS=:", "PYTHONPATH=/tmp", "PYTHONSTARTUP=/tmp/x.py", "NODE_OPTIONS=--require=/tmp/x.js",
+            "BUN_CONFIG_REGISTRY=x", "RUBYOPT=-rx", "RUBY_YJIT_ENABLE=1",
+            "PERL5OPT=-Mx", "PERLLIB=/tmp/evil", "perllib=/tmp/evil",
+            "LUA_INIT=x", "PHP_INI_DIR=/tmp/x", "GIT_SSH_COMMAND=x", "SSH_ASKPASS=/tmp/x",
+            "OPENSSL_CONF=/tmp/x", "SSL_CERT_FILE=/tmp/x", "ZSH_ENV=/tmp/x", "SHINIT=/tmp/x",
+            "JAVA_TOOL_OPTIONS=-javaagent:x", "_JAVA_OPTIONS=-Xmx1g", "DOTNET_STARTUP_HOOKS=/tmp/x",
+            "TMPDIR=/tmp/x", "HOME=/tmp/x", "XDG_CONFIG_HOME=/tmp/x", "RUSTC_WRAPPER=x",
+            "CARGO_TARGET_DIR=/tmp/x", "GOFLAGS=-x", "GOENV=/tmp/x", "ZIG_GLOBAL_CACHE_DIR=/tmp/x",
+        ]
+        for be in bad_envs {
+            assert (try transfusion.port_exec.validate_env_entry(be)) is Result.Err(_)
+        }
+        assert (try transfusion.port_exec.validate_env_entry("APP_MODE=prod")) is Result.Ok(_)
+        assert (try transfusion.port_exec.validate_env_entry("MY_FLAG=1")) is Result.Ok(_)
+        assert (try transfusion.port_exec.validate_env_entry("FOO=bar")) is Result.Ok(_)
+        assert (try transfusion.port_exec.validate_env_entry("LC_ALL=C")) is Result.Ok(_)
+        assert (try transfusion.port_exec.validate_env_entry("TZ=UTC")) is Result.Ok(_)
+
+        // P1-2 + R2-2: --public --dry-run strictly redacts PORT_PROMPT.md (incl. env key names) and maps custom --from to "custom".
+        let pub_src = std.path.join(root, "pub_secret_src")
+        let pub_out = std.path.join(root, "pub_secret_out")
+        std.sys.Fs.make_dir_all(pub_src)?
+        transfusion.util.write_text_file(std.path.join(pub_src, "spec.txt"), "SECRET_SOURCE_TOKEN_999\n")?
+        let pub_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: pub_src,
+            out_dir: pub_out.clone(),
+            from_lang: "secret_custom_lang",
+            donor_bin: .None,
+            donor_cmd: .Some("sh -c 'printf \"OUT:%s:%s\\n\" \"$$INTERNAL_SECRET_KEY\" \"$$(cat)\"'"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase {
+                name: "secret_case",
+                args: ["--secret-arg"],
+                stdin_bytes: std.bytes.of_str("SECRET_STDIN_PAYLOAD"),
+                env_vars: ["INTERNAL_SECRET_KEY=TOP_SECRET_VAL"],
+            }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("secret_pkg"),
+            caps_csv: "Stdio,Env",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: true,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert pub_rep.ok
+        let pub_prompt = std.sys.Fs.read_text(std.path.join(pub_out, "PORT_PROMPT.md"))?
+        assert !pub_prompt.contains("TOP_SECRET_VAL")
+        assert !pub_prompt.contains("INTERNAL_SECRET_KEY")
+        assert !pub_prompt.contains("SECRET_STDIN_PAYLOAD")
+        assert !pub_prompt.contains("SECRET_SOURCE_TOKEN_999")
+        assert !pub_prompt.contains("secret_custom_lang")
+        assert !pub_prompt.contains("--secret-arg")
+        assert !pub_prompt.contains(root)
+        assert pub_prompt.contains("1 var(s) redacted")
+        let pub_brief = std.sys.Fs.read_text(std.path.join(pub_out, "port-brief.json"))?
+        assert pub_brief.contains("\"lang\": \"custom\"")
+        assert !pub_brief.contains("secret_custom_lang")
+        let san_rep = transfusion.port_report.sanitize_port_report_public(pub_rep)
+        assert san_rep.lang == "custom"
+        assert transfusion.port_detect.public_lang_label("python") == "python"
+
+        // P1-3: Case stdin_file confinement (reject abs, .., symlink ancestor) and overlap guard.
+        let case_dir = std.path.join(root, "case_dir")
+        let outside_dir = std.path.join(root, "outside_dir")
+        std.sys.Fs.make_dir_all(case_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let out_secret = std.path.join(outside_dir, "secret.txt")
+        transfusion.util.write_text_file(out_secret, "escaped")?
+        let sym_sub = std.path.join(case_dir, "sym_sub")
+        std.sys.Fs.symlink(outside_dir, sym_sub)?
+        let good_in = std.path.join(case_dir, "good_in.txt")
+        transfusion.util.write_text_file(good_in, "safe-in")?
+
+        let cf_abs = std.path.join(case_dir, "abs.json")
+        transfusion.util.write_text_file(cf_abs, "[{\"name\":\"a\",\"args\":[],\"stdin_file\":\"${out_secret}\"}]\n")?
+        assert (try transfusion.port_loop.parse_case_file(cf_abs, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })) is Result.Err(_)
+        let cf_dotdot = std.path.join(case_dir, "dotdot.json")
+        transfusion.util.write_text_file(cf_dotdot, "[{\"name\":\"d\",\"args\":[],\"stdin_file\":\"../outside_dir/secret.txt\"}]\n")?
+        assert (try transfusion.port_loop.parse_case_file(cf_dotdot, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })) is Result.Err(_)
+        let cf_sym = std.path.join(case_dir, "sym.json")
+        transfusion.util.write_text_file(cf_sym, "[{\"name\":\"s\",\"args\":[],\"stdin_file\":\"sym_sub/secret.txt\"}]\n")?
+        assert (try transfusion.port_loop.parse_case_file(cf_sym, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })) is Result.Err(_)
+        let cf_good = std.path.join(case_dir, "good.json")
+        transfusion.util.write_text_file(cf_good, "[{\"name\":\"g\",\"args\":[],\"stdin_file\":\"good_in.txt\"}]\n")?
+        let good_cs = transfusion.port_loop.parse_case_file(cf_good, transfusion.port_loop.CaseDefaults { compare_json: false, allow_nonzero: false })?
+        assert good_cs.len() == 1
+        assert (good_cs[0].stdin_file_path) is .Some(_)
+        let good_canon = std.sys.Fs.resolve(good_in)?
+        let prot = transfusion.port_exec.ProtectedInputs {
+            blood_bin: std.path.join(root, "b"),
+            donor_bin: .None,
+            case_file: .Some(cf_good),
+            stdin_file: .None,
+            extra_input_files: [good_canon.clone()],
+        }
+        let col_case_in: Result<transfusion.port_exec.ValidatedPaths, transfusion.util.MsgError> = try transfusion.port_exec.validate_paths_before_write(
+            outside_dir, false, std.path.join(root, "out_guard"), "demo", prot, .None, .Some(good_canon),
+        )
+        assert (col_case_in) is Result.Err(_)
+
+        // P1-4: Snapshot traversal refuses symlinked subdirectories and symlinked roots.
+        let snap_src = std.path.join(root, "snap_src")
+        std.sys.Fs.make_dir_all(snap_src)?
+        std.sys.Fs.symlink(outside_dir, std.path.join(snap_src, "link_dir"))?
+        let vis: u64 = 0
+        let snap_res: Result<(), transfusion.util.MsgError> = try transfusion.port_exec.copy_dir_snapshot(snap_src, std.path.join(root, "snap_dst"), 0, mut vis, .DonorSource)
+        assert (snap_res) is Result.Err(_)
+
+        // P1-5: --build-cmd + --donor-cmd runs inside scratch snapshot cwd & expands $TRANSFUSION_OUT_BIN!
+        let bc_src = std.path.join(root, "bc_src")
+        let bc_out = std.path.join(root, "bc_out")
+        std.sys.Fs.make_dir_all(bc_src)?
+        transfusion.util.write_text_file(std.path.join(bc_src, "main.c"), "#include <stdio.h>\nint main(void){return 0;}\n")?
+        let bc_rep = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: bc_src.clone(),
+            out_dir: bc_out.clone(),
+            from_lang: "c",
+            donor_bin: .None,
+            build_cmd: .Some("mkdir -p target && printf '#!/bin/sh\\necho scratch-rel-jar-ok\\n' > target/run.sh && chmod +x target/run.sh"),
+            donor_cmd: .Some("sh target/run.sh"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "rel", args: [] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("bc_demo"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert bc_rep.ok
+        let bc_prompt = std.sys.Fs.read_text(std.path.join(bc_out, "PORT_PROMPT.md"))?
+        assert bc_prompt.contains("scratch-rel-jar-ok")
+        assert !transfusion.util.path_exists(std.path.join(bc_src, "target"))
+
+        let bc_out2 = std.path.join(root, "bc_out2")
+        let bc_rep2 = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: bc_src.clone(),
+            out_dir: bc_out2.clone(),
+            from_lang: "c",
+            donor_bin: .None,
+            build_cmd: .Some("printf '#!/bin/sh\\necho \"outbin:$$1\"\\n' > \"$$TRANSFUSION_OUT_BIN\" && chmod +x \"$$TRANSFUSION_OUT_BIN\""),
+            donor_cmd: .Some("\"$$TRANSFUSION_OUT_BIN\" expanded_ok"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "ph", args: [] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("bc_demo2"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert bc_rep2.ok
+        assert std.sys.Fs.read_text(std.path.join(bc_out2, "PORT_PROMPT.md"))?.contains("outbin:expanded_ok")
+
+        // R2-3: Relative --donor-cmd executable paired with --build-cmd MUST resolve strictly inside scratch (never fall back to caller cwd!).
+        let bc_out3 = std.path.join(root, "bc_out3")
+        let bc_rel_ok = transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: bc_src.clone(),
+            out_dir: bc_out3.clone(),
+            from_lang: "c",
+            donor_bin: .None,
+            build_cmd: .Some("mkdir -p target && printf '#!/bin/sh\\necho direct-rel-exec-ok\\n' > target/app && chmod +x target/app"),
+            donor_cmd: .Some("./target/app"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "rel_bin", args: [] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("bc_demo3"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })?
+        assert bc_rel_ok.ok
+        assert std.sys.Fs.read_text(std.path.join(bc_out3, "PORT_PROMPT.md"))?.contains("direct-rel-exec-ok")
+
+        // Caller cwd contains `./package.blood`, but --build-cmd does NOT create it in scratch -> must fail closed!
+        assert transfusion.util.is_regular_nofollow("./package.blood")
+        let bc_out_fail = std.path.join(root, "bc_out_fail")
+        let bc_fallback_res: Result<transfusion.port_report.PortReport, transfusion.port_loop.PortError> = try transfusion.port_loop.run_port(transfusion.port_loop.PortOptions {
+            source: bc_src,
+            out_dir: bc_out_fail,
+            from_lang: "c",
+            donor_bin: .None,
+            build_cmd: .Some("true"),
+            donor_cmd: .Some("./package.blood"),
+            case_file: .None,
+            agent_cmd: .None,
+            cases: [transfusion.port_detect.PortCase { name: "stale", args: [] }],
+            max_iters: 2,
+            blood: "blood",
+            pkg_name: .Some("bc_fail"),
+            caps_csv: "Stdio",
+            card_svg: .None,
+            report_file: .None,
+            public_mode: false,
+            dry_run: true,
+            timeout_secs: 60,
+        })
+        let .Err(bc_fallback_err) = bc_fallback_res else {
+            assert false
+            return
+        }
+        assert bc_fallback_err.msg.contains("not found inside scratch build directory")
+
+        // P1-6: Extensionless scripts > 256 bytes (e.g. ~5 KB) are cleanly detected by shebang!
+        let big_script = std.path.join(root, "big_extensionless_tool")
+        let sb = std.bytes.Bytes.with_capacity(5_000)
+        sb.push_str("#!/usr/bin/env python3\n")
+        for _ in 0u64..80u64 {
+            sb.push_str("# padding line to exceed 256 bytes by a wide margin 0123456789abcdef\n")
+        }
+        sb.push_str("print('ok')\n")
+        transfusion.util.write_atomic_mode(big_script, sb.view_of(), .Some(493u32))?
+        assert transfusion.port_detect.detect_shebang_lang(big_script) == .Some("python")
+        assert transfusion.port_detect.detect_lang(big_script, "auto")? == "python"
+    }
+}

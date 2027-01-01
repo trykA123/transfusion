@@ -1,0 +1,10 @@
+Package {
+    name: "transfusion"
+    version: "0.0.1"
+    toolchain: "0.0.30"
+    src: "."
+    entry: "transfusion.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Clock]
+    test_caps: [.Env, .Fs, .Stdio, .Process, .Clock]
+    grants: []
+}

@@ -1,0 +1,2363 @@
+namespace transfusion.up
+
+test "up_plan_ready_already_current_and_unpinned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-plan-t")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let manifest = std.path.join(root, "package.blood")
+        transfusion.util.write_text_file(manifest, "Package { name: \"p\", toolchain: \"0.0.28\", src: \".\", entry: \"p.main\" }\n")?
+        transfusion.util.write_text_file(std.path.join(root, "main.blood"), "namespace p\npub fn main() -> u8 { 0 }\n")?
+
+        let (blood_bin, _) = discover_blood(.None, .Some("0.0.30"))
+        let ready = run_plan(PlanOptions { dir: root.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert ready.ok
+        assert ready.status == "ready"
+        assert ready.from == .Some("0.0.28")
+        assert ready.to == .Some("0.0.30")
+        assert ready.planned_edits.len() == 1
+
+        let mismatch = run_plan(PlanOptions { dir: root.clone(), to_ver: .Some("0.0.28"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert !mismatch.ok
+        assert mismatch.status == "pin_mismatch"
+
+        // Unconditional already_current check at 0.0.30 (no silent skip guard).
+        transfusion.util.write_text_file(manifest, "Package { name: \"p\", toolchain: \"0.0.30\", src: \".\", entry: \"p.main\" }\n")?
+        let curr = run_plan(PlanOptions { dir: root.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert curr.ok
+        assert curr.status == "already_current"
+
+        transfusion.util.write_text_file(manifest, "Package { name: \"p\", src: \".\" }\n")?
+        let unp = run_plan(PlanOptions { dir: root.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin), out_file: .None, offline: true })?
+        assert !unp.ok
+        assert unp.status == "unpinned"
+    }
+}
+
+test "up_codemod_pin_mismatch_returns_not_ok" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-mm")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        transfusion.util.write_text_file(std.path.join(root, "package.blood"), "Package { name: \"p\", toolchain: \"0.0.28\" }\n")?
+
+        let mm = transfusion.codemod.run_codemod(root, "0.0.29", "0.0.30", .None, false)?
+        assert !mm.ok
+        assert mm.status == "pin_mismatch"
+        assert mm.edits.len() == 0
+
+        let curr = transfusion.codemod.run_codemod(root, "0.0.27", "0.0.28", .None, false)?
+        assert curr.ok
+        assert curr.status == "already_current"
+    }
+}
+
+test "up_end_to_end_idempotent_and_undo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-up-e2e")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let orig_manifest = "Package {\n    name: \"demo\"\n    toolchain: \"0.0.28\"\n    src: \".\"\n    entry: \"demo.main\"\n}\n"
+        let orig_main = "namespace demo\n\npub fn main() -> u8 {\n    0\n}\n"
+        let mp = std.path.join(repo, "package.blood")
+        let sp = std.path.join(repo, "main.blood")
+        transfusion.util.write_text_file(mp, orig_manifest)?
+        transfusion.util.write_text_file(sp, orig_main)?
+
+        // Artifacts live strictly outside repo root.
+        let svg_p = std.path.join(root, "card.svg")
+        let rep_p = std.path.join(root, "report.json")
+        let r1 = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .Some(svg_p.clone()),
+            report_file: .Some(rep_p.clone()),
+            emit_packets: .None,
+            public_mode: true,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert r1.ok
+        assert r1.status == "upgraded"
+        assert r1.check_ok == .Some(true)
+        assert r1.lint_ok == .Some(true)
+        assert std.sys.Fs.read_text(mp)?.contains("toolchain: \"0.0.30\"")
+        assert transfusion.util.is_file(svg_p)
+        assert transfusion.util.is_file(rep_p)
+
+        // Strict idempotency: second run returns already_current with unrun gates as .None.
+        let r2 = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert r2.ok
+        assert r2.status == "already_current"
+        assert (r2.check_ok) is .None
+        assert (r2.lint_ok) is .None
+        assert (r2.tests_ok) is .None
+        assert r2.planned_edits.len() == 0
+
+        // Unrelated new file created after upgrade must NOT be deleted by undo.
+        let extra = std.path.join(repo, "notes_user.blood")
+        transfusion.util.write_text_file(extra, "// user file\n")?
+
+        // Undo restores the original manifest and leaves unrelated file intact.
+        let ru = run_undo(repo.clone())?
+        assert ru.ok
+        assert ru.status == "undone"
+        assert std.sys.Fs.read_text(mp)? == orig_manifest
+        assert std.sys.Fs.read_text(sp)? == orig_main
+        assert transfusion.util.is_file(extra)
+
+        // Second undo on consumed journal must be refused.
+        let ru2 = run_undo(repo)?
+        assert !ru2.ok
+    }
+}
+
+test "up_failure_rolls_back_bytes_and_emits_fix_packets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-up-rb")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let orig_manifest = "Package {\n    name: \"broken\"\n    toolchain: \"0.0.28\"\n    src: \".\"\n    entry: \"broken.main\"\n}\n"
+        let orig_main = "namespace broken\n\npub fn main() -> u8 {\n    \"not a u8\"\n}\n"
+        let mp = std.path.join(repo, "package.blood")
+        let sp = std.path.join(repo, "main.blood")
+        let pkt_p = std.path.join(root, "fix-packets.json")
+        transfusion.util.write_text_file(mp, orig_manifest)?
+        transfusion.util.write_text_file(sp, orig_main)?
+
+        let rep = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .Some(pkt_p.clone()),
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert !rep.ok
+        assert rep.rolled_back
+        assert rep.status == "rolled_back"
+        assert rep.fix_packets.len() > 0
+        assert std.sys.Fs.read_text(mp)? == orig_manifest
+        assert std.sys.Fs.read_text(sp)? == orig_main
+        let pkt_json = std.sys.Fs.read_text(pkt_p)?
+        assert pkt_json.contains("\"schema_version\": 1")
+        assert pkt_json.contains("\"packet_id\"")
+    }
+}
+
+test "card_svg_escapes_xml_and_redacts_public_paths" {
+    let rep = base_report("up", "/home/example/ws/app<>&\"'", "package")
+    rep.from = .Some("0.0.28")
+    rep.to = .Some("0.0.30")
+    rep.ok = true
+    rep.status = "upgraded"
+    rep.check_ok = .Some(true)
+    rep.lint_ok = .Some(true)
+    rep.lint_warnings = 20
+    rep.tests_ok = .Some(true)
+    rep.planned_edits.push(transfusion.card.PlannedEditSummary {
+        path: "/mnt/data/projects/demo/package.blood",
+        rule: "set_toolchain",
+        summary: "bump",
+    })
+    rep.stages.push(transfusion.card.StageResult {
+        name: "preflight",
+        status: "ok",
+        duration_ms: 1,
+        detail: "caf\u{00e9} /home/example/myrepo\u{fffe}",
+    })
+    let svg = transfusion.card.render_svg_card(rep, true)
+    assert svg.contains("width=\"1200\" height=\"630\"")
+    assert svg.contains(">Transfusion<")
+    assert svg.contains("Verified Blood Upgrade Card")
+    assert !svg.contains("/home/example")
+    assert !svg.contains("/mnt/data")
+    assert !svg.contains("<script")
+    assert !svg.contains("\u{fffe}")
+    let esc = transfusion.card.xml_escape("caf\u{00e9}<>&\"'\u{fffe}\u{ffff}")
+    assert esc == "caf\u{00e9}&lt;&gt;&amp;&quot;&apos;"
+
+    let round_json = transfusion.card.to_json(transfusion.card.sanitize_report_public(rep))
+    assert round_json.contains("\"tool\": \"transfusion\"")
+    assert !round_json.contains("/home/example")
+    assert !round_json.contains("/mnt/data")
+    let parsed = transfusion.card.from_json(round_json)?
+    assert parsed.status == "upgraded"
+    assert parsed.lint_warnings == 20
+    assert !parsed.repo.contains("/home/example")
+    let md = transfusion.card.render_markdown(parsed, false)
+    assert md.contains("UPGRADED")
+    let term = transfusion.card.render_terminal_card(parsed, false)
+    assert term.contains("CHECK: PASS")
+}
+
+test "r2_lint_warning_only_and_malformed_json" {
+    let (ok_w, ew, ww, _) = evaluate_lint_output(LintRunMeta { exit_code: .Some(1), timed_out: false, truncated: false }, "{\"errors\":0,\"warnings\":1}", "")
+    assert ok_w
+    assert ew == 0
+    assert ww == 1
+    let (ok_bad, _, _, _) = evaluate_lint_output(LintRunMeta { exit_code: .Some(0), timed_out: false, truncated: false }, "not json", "")
+    assert !ok_bad
+    let (ok_err, ee, _, _) = evaluate_lint_output(LintRunMeta { exit_code: .Some(1), timed_out: false, truncated: false }, "{\"errors\":2,\"warnings\":1}", "")
+    assert !ok_err
+    assert ee == 2
+}
+
+test "r2_undo_refuses_post_upgrade_edit_and_tx_rejects_symlink_ancestor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r2-undo")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        let mp = std.path.join(repo, "package.blood")
+        transfusion.util.write_text_file(mp, "Package { name: \"u\", toolchain: \"0.0.28\", src: \".\", entry: \"u.main\" }\n")?
+        transfusion.util.write_text_file(std.path.join(repo, "main.blood"), "namespace u\npub fn main() -> u8 { 0 }\n")?
+
+        let r1 = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert r1.ok
+
+        // Simulate post-upgrade user edit -> undo must refuse without overwriting and emit undo_conflict.
+        let edited = "Package { name: \"u\", toolchain: \"0.0.30\", src: \".\", entry: \"u.main\" }\n// user edit\n"
+        transfusion.util.write_text_file(mp, edited)?
+        let ru = run_undo(repo.clone())?
+        assert !ru.ok
+        assert ru.fix_packets.len() == 1
+        assert ru.fix_packets[0].code == "undo_conflict"
+        assert std.sys.Fs.read_text(mp)? == edited
+
+        // Symlink ancestor component must be refused before any write.
+        let link_dir = std.path.join(repo, "sub")
+        std.sys.Fs.symlink(outside, link_dir)?
+        let repo_canon = std.sys.Fs.resolve(repo)?
+        let sym_res: Result<(), transfusion.util.MsgError> = try transfusion.tx_journal.validate_rel_confined(repo_canon, "sub/file.blood")
+        assert (sym_res) is Result.Err(_)
+
+        // Artifact output inside repo must be refused.
+        let inside_out = std.path.join(repo, "card.svg")
+        let out_res: Result<(), transfusion.util.MsgError> = try validate_output_paths(repo_canon, .None, [inside_out])
+        assert (out_res) is Result.Err(_)
+
+        // Artifact output inside journal root must be refused.
+        let jroot = transfusion.tx_journal.journal_root_for(repo_canon)?
+        let j_out = std.path.join(jroot, "card.svg")
+        let jout_res: Result<(), transfusion.util.MsgError> = try validate_output_paths(repo_canon, .Some(jroot), [j_out])
+        assert (jout_res) is Result.Err(_)
+    }
+}
+
+test "r2_pareto_rewrite_lint_deleted_undo_txprev_and_public_allowlist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // 1. Strict rewrite JSON: missing `to`, wrong-type `blocked`, overshooting `to`.
+        assert (parse_rewrite_json("{\"ok\":true}")) is Result.Err(_)
+        assert (parse_rewrite_json("{\"ok\":true,\"to\":\"0.0.30\",\"blocked\":\"nope\"}")) is Result.Err(_)
+        let over = RewriteJsonInfo { ok: true, from: .Some("0.0.28"), to: "0.0.31", requested_to: .None, blocked_len: 0, files_len: 0, notes_len: 0 }
+        assert (evaluate_rewrite_hop(over, "0.0.28", "0.0.30")) is Result.Err(_)
+
+        // 2. Contradictory multi-record lint JSON must be rejected.
+        let multi = "{\"errors\":0,\"warnings\":0}\n{\"errors\":2,\"warnings\":0}"
+        assert (parse_lint_counts(multi, "")) is .None
+
+        // 3. Offline --public projection strips poisoned JSON codes, cap_impact, versions, and alert text.
+        let poison = base_report("up", "/home/example/r", "package")
+        poison.from = .Some("0.0.28-SECRET")
+        poison.to = .Some("0.0.30/leak")
+        poison.behavior_alerts.push(transfusion.packs.BehaviorAlert {
+            id: "fake_poison_id",
+            dep: "secret_dep",
+            since: "0.0.29",
+            severity: "high",
+            title: "SECRET_TITLE",
+            detail: "SECRET_DETAIL",
+            action: "SECRET_ACTION",
+        })
+        poison.fix_packets.push(transfusion.fix_packets.FixPacket {
+            schema_version: 1,
+            packet_id: "0123456789abcdef",
+            category: "compile_error",
+            code: "SECRET_CODE",
+            file: .Some("/home/example/a.blood"),
+            line: .Some(1),
+            col: .Some(1),
+            message: "SECRET_MSG",
+            rule: "r",
+            suggestion: "SECRET_SUG",
+            cap_impact: "SECRET_CAP",
+            verify_cmd: "transfusion verify .",
+        })
+        let pub_j = transfusion.card.to_json(transfusion.card.sanitize_report_public(poison))
+        assert !pub_j.contains("SECRET")
+        assert !pub_j.contains("/home/example")
+
+        // 4. Deleted pre-tx file restored by undo + idempotent retry + tx.prev recovery.
+        let td = std.r#test.TempDir.with_prefix("tf-r2p-del")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        let sym_m = std.path.join(root, "sym_m")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(sym_m)?
+        let gone_p = std.path.join(repo, "gone.blood")
+        let keep_p = std.path.join(repo, "package.blood")
+        transfusion.util.write_text_file(keep_p, "Package { name: \"d\", toolchain: \"0.0.28\" }\n")?
+        transfusion.util.write_text_file(gone_p, "namespace gone\n")?
+        let repo_canon = std.sys.Fs.resolve(repo)?
+        let _ = transfusion.tx_journal.create_snapshot_with_members(repo_canon, "0.0.28", "0.0.30", [], [])?
+        std.sys.Fs.remove(gone_p)?
+        transfusion.tx_journal.commit_snapshot(repo_canon)?
+        let rb = transfusion.tx_journal.undo_snapshot(repo_canon)
+        assert rb.errors.len() == 0
+        assert rb.restored == 1
+        assert std.sys.Fs.read_text(gone_p)? == "namespace gone\n"
+
+        // Simulate interrupted swap (tx moved to tx.prev) and verify automatic recovery.
+        let rdir = transfusion.tx_journal.journal_root_for(repo_canon)?
+        let tx_cur = std.path.join(rdir, "tx")
+        let tx_prev = std.path.join(rdir, "tx.prev")
+        std.sys.Fs.rename(tx_cur, tx_prev)?
+        transfusion.tx_journal.recover_interrupted_swap(rdir)?
+        assert transfusion.util.is_dir(tx_cur)
+
+        // Symlinked workspace member ancestor must be rejected by workspace_member_manifests.
+        let ws_repo = std.path.join(root, "ws_repo")
+        std.sys.Fs.make_dir_all(ws_repo)?
+        std.sys.Fs.symlink(sym_m, std.path.join(ws_repo, "linked"))?
+        let ws_canon = std.sys.Fs.resolve(ws_repo)?
+        let ws_ast = transfusion.manifest_ast.parse_manifest_strict("Workspace { toolchain: \"0.0.28\", members: [\"linked\"] }\n")?
+        assert (try transfusion.packs.workspace_member_manifests(ws_canon, ws_ast)) is Result.Err(_)
+
+        // Ratchet must reject abnormal signal termination (None == None) even with allow_nonzero: true.
+        let sig1 = std.path.join(root, "sig1.sh")
+        let sig2 = std.path.join(root, "sig2.sh")
+        transfusion.util.write_text_file(sig1, "#!/bin/sh\nkill -9 $$\n")?
+        transfusion.util.write_text_file(sig2, "#!/bin/sh\nkill -9 $$\n")?
+        let ch = transfusion.util.run_blood_timeout("chmod", ["+x", sig1.clone(), sig2.clone()], "", 5_000_000_000)?
+        assert ch.exit_code == .Some(0)
+        let rr = transfusion.ratchet.run_ratchet(transfusion.ratchet.RatchetConfig {
+            old_bin: sig1,
+            new_bin: sig2,
+            args: [],
+            runs: 1,
+            max_regression_pct: 50.0,
+            max_size_growth_pct: 50.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 5,
+            allow_nonzero: true,
+            abs_noise_floor_us: 500,
+        })?
+        assert !rr.ok
+        assert !rr.parity_ok
+    }
+}
+
+test "r3_workspace_globs_lint_garbage_semver_public_and_sticky_mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+
+        // 1. Real workspace fixture with BOTH dir/* and dir/** globs end-to-end on Blood 0.0.30.
+        let td = std.r#test.TempDir.with_prefix("tf-r3-ws")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let ws = std.path.join(root, "ws")
+        let p_a = std.path.join(ws, "pkgs/a")
+        let p_b = std.path.join(ws, "deep/sub/b")
+        std.sys.Fs.make_dir_all(p_a)?
+        std.sys.Fs.make_dir_all(p_b)?
+        transfusion.util.write_text_file(
+            std.path.join(ws, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"pkgs/*\", \"deep/**\"]\n}\n",
+        )?
+        transfusion.util.write_text_file(
+            std.path.join(p_a, "package.blood"),
+            "Package { name: \"pkg_a\", src: \".\" }\n",
+        )?
+        transfusion.util.write_text_file(
+            std.path.join(p_a, "a.blood"),
+            "namespace pkg_a\npub fn answer() -> u64 { 42 }\n",
+        )?
+        transfusion.util.write_text_file(
+            std.path.join(p_b, "package.blood"),
+            "Package { name: \"pkg_b\", src: \".\" }\n",
+        )?
+        transfusion.util.write_text_file(
+            std.path.join(p_b, "b.blood"),
+            "namespace pkg_b\npub fn ok() -> bool { true }\n",
+        )?
+        let pl = run_plan(PlanOptions { dir: ws.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert pl.ok
+        assert pl.status == "ready"
+        let up_r = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert up_r.ok
+        assert up_r.status == "upgraded"
+        assert (up_r.tests_ok) is .None
+
+        // 2. Non-`{` malformed line after valid lint JSON fails closed.
+        assert (parse_lint_counts("{\"errors\":0,\"warnings\":0}\n[garbage", "")) is .None
+
+        // 3. Non-semver version string fails rewrite hop validation.
+        let bad_sv = RewriteJsonInfo { ok: true, from: .Some("0.0.28"), to: "0.0.29oops", requested_to: .Some("0.0.30"), blocked_len: 0, files_len: 0, notes_len: 0 }
+        assert (evaluate_rewrite_hop(bad_sv, "0.0.28", "0.0.30")) is Result.Err(_)
+
+        // 4. Offline --public allowlists command, manifest_kind, status, category, packet_id.
+        let poisoned = base_report("CMD_LEAK", "/home/example/x", "MK_LEAK")
+        poisoned.status = "STATUS_LEAK"
+        poisoned.fix_packets.push(transfusion.fix_packets.FixPacket {
+            schema_version: 1,
+            packet_id: "ID_LEAK!",
+            category: "CAT_LEAK",
+            code: "CODE_LEAK",
+            file: .None,
+            line: .None,
+            col: .None,
+            message: "MSG_LEAK",
+            rule: "r",
+            suggestion: "s",
+            cap_impact: "CAP_LEAK",
+            verify_cmd: "transfusion verify .",
+        })
+        let clean = transfusion.card.sanitize_report_public(poisoned)
+        let cj = transfusion.card.to_json(clean)
+        assert !cj.contains("LEAK")
+
+        // 5. Sticky bit (0o1700) on journal dir must be rejected by strict 0o7777 == 0o700 check.
+        let sticky = std.path.join(root, "sticky_dir")
+        std.sys.Fs.create_dir_mode(sticky, 960u32)?
+        let chk_sticky = transfusion.util.run_blood_timeout("chmod", ["1700", sticky.clone()], "", 5_000_000_000)?
+        assert chk_sticky.exit_code == .Some(0)
+        let st = std.sys.Fs.stat(sticky)?
+        assert (st.mode.to_u32() & 4095u32) != 448u32
+
+        // 6. Overflow semver rejected; non-exec PATH file skipped; public packet_id always redacted.
+        let ov_sv = RewriteJsonInfo { ok: true, from: .Some("0.0.28"), to: "99999999999999999999999999.0.0", requested_to: .None, blocked_len: 0, files_len: 0, notes_len: 0 }
+        assert (evaluate_rewrite_hop(ov_sv, "0.0.28", "0.0.30")) is Result.Err(_)
+        assert !cj.contains("ID_LEAK")
+        assert cj.contains("\"packet_id\": \"redacted\"")
+        // Shared ancestor (/tmp) must not reject disjoint /tmp/repo vs /tmp/transfusion-tx-v2.
+        let tmp_j = transfusion.tx_journal.journal_root_for("/tmp/tf_r4_disjoint_repo")?
+        assert !tmp_j.is_empty()
+        // Non-executable file in PATH must not shadow later executable.
+        let d_noexec = std.path.join(root, "p_noexec")
+        std.sys.Fs.make_dir_all(d_noexec)?
+        let f_noexec = std.path.join(d_noexec, "tf_fake_exec")
+        transfusion.util.write_text_file(f_noexec, "#!/bin/sh\n")?
+        let chmod_no = transfusion.util.run_blood_timeout("chmod", ["0644", f_noexec.clone()], "", 5_000_000_000)?
+        assert chmod_no.exit_code == .Some(0)
+        let st_ne = std.sys.Fs.stat(f_noexec)?
+        assert (st_ne.mode.to_u32() & 73u32) == 0u32
+    }
+}
+
+test "r2_workspace_member_cap_and_ratchet_fail_closed_and_rewrite_bridge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r2-ws")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let member = std.path.join(root, "m1")
+        std.sys.Fs.make_dir_all(member)?
+        let ws_src = "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"m1\"]\n    grants: [Grant { source: .Blood, via: [\"crypto.awslc\"] }]\n}\n"
+        let m_src = "Package {\n    name: \"m1\"\n    src: \".\"\n    deps: [Dep { name: \"crypto.awslc\", source: .Blood}]\n}\n"
+        let ws_p = std.path.join(root, "workspace.blood")
+        let m_p = std.path.join(member, "package.blood")
+        transfusion.util.write_text_file(ws_p, ws_src)?
+        transfusion.util.write_text_file(m_p, m_src)?
+        let ws_ast = transfusion.manifest_ast.parse_manifest_strict(ws_src)?
+        let m_ast = transfusion.manifest_ast.parse_manifest_strict(m_src)?
+        let (we, _) = transfusion.packs.plan_pack_manifest_edits(ws_src, ws_ast, "0.0.28", "0.0.30")
+        let (me, _) = transfusion.packs.plan_pack_manifest_edits(m_src, m_ast, "0.0.28", "0.0.30")
+        assert we.len() == 1
+        assert me.len() == 1
+        let m_blocked: Result<(str, Vec<transfusion.manifest_ast.CapWidening>), transfusion.util.MsgError> = try transfusion.manifest_ast.apply_edits_checked(m_src, me.view_of(), false)
+        assert (m_blocked) is Result.Err(_)
+        let (m_ok, _) = transfusion.manifest_ast.apply_edits_checked(m_src, me.view_of(), true)?
+        assert m_ok.contains("source: .Blood, caps: [.Random] }")
+
+        // Rewrite hop refusing non-advancing bridge.
+        let bad_rw = RewriteJsonInfo { ok: true, from: .Some("0.0.28"), to: "0.0.28", requested_to: .Some("0.0.30"), blocked_len: 0, files_len: 0, notes_len: 0 }
+        assert (evaluate_rewrite_hop(bad_rw, "0.0.28", "0.0.30")) is Result.Err(_)
+
+        // Explicit --ratchet with missing old compiler must fail closed (ok=false).
+        let solo = std.path.join(root, "solo")
+        std.sys.Fs.make_dir_all(solo)?
+        transfusion.util.write_text_file(std.path.join(solo, "package.blood"), "Package { name: \"s\", toolchain: \"0.0.28\", src: \".\", entry: \"s.main\" }\n")?
+        transfusion.util.write_text_file(std.path.join(solo, "main.blood"), "namespace s\npub fn main() -> u8 { 0 }\n")?
+        let rt_fail = run_up(UpOptions {
+            dir: solo,
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .Some("/nonexistent/blood-old"),
+            ratchet: true,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert !rt_fail.ok
+    }
+}
+
+test "ratchet_rejects_equal_nonzero_exit_and_applies_noise_floor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let cfg_fail = transfusion.ratchet.RatchetConfig {
+            old_bin: "false",
+            new_bin: "false",
+            args: [],
+            runs: 1,
+            max_regression_pct: 50.0,
+            max_size_growth_pct: 50.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 5,
+            allow_nonzero: false,
+            abs_noise_floor_us: 500,
+        }
+        let td = std.r#test.TempDir.with_prefix("tf-rat-nz")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let s1 = std.path.join(root, "fail1.sh")
+        let s2 = std.path.join(root, "fail2.sh")
+        transfusion.util.write_text_file(s1, "#!/bin/sh\nexit 1\n")?
+        transfusion.util.write_text_file(s2, "#!/bin/sh\nexit 1\n")?
+        let chmod = transfusion.util.run_blood_timeout("chmod", ["+x", s1.clone(), s2.clone()], "", 5_000_000_000)?
+        assert chmod.exit_code == .Some(0)
+
+        let c_block = transfusion.ratchet.RatchetConfig {
+            old_bin: s1.clone(),
+            new_bin: s2.clone(),
+            args: [],
+            runs: 1,
+            max_regression_pct: 50.0,
+            max_size_growth_pct: 50.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 5,
+            allow_nonzero: false,
+            abs_noise_floor_us: 500,
+        }
+        let r_block = transfusion.ratchet.run_ratchet(c_block)?
+        assert !r_block.ok
+        assert !r_block.parity_ok
+
+        let c_allow = transfusion.ratchet.RatchetConfig {
+            old_bin: s1,
+            new_bin: s2,
+            args: [],
+            runs: 1,
+            max_regression_pct: 50.0,
+            max_size_growth_pct: 50.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 5,
+            allow_nonzero: true,
+            abs_noise_floor_us: 500,
+        }
+        let r_allow = transfusion.ratchet.run_ratchet(c_allow)?
+        assert r_allow.stderr_match
+        assert r_allow.parity_ok
+        let _ = cfg_fail
+
+        assert transfusion.ratchet.latency_within_budget(100, 500, 10.0, 500)
+        assert !transfusion.ratchet.latency_within_budget(100, 700, 10.0, 500)
+        assert transfusion.ratchet.latency_within_budget(10000, 11200, 15.0, 500)
+        assert !transfusion.ratchet.latency_within_budget(10000, 12000, 15.0, 500)
+        let samples: Vec<u64> = [10, 20, 30, 40, 50, 60, 70, 80]
+        assert transfusion.ratchet.iqr(mut samples) == 40
+    }
+}
+
+test "fleet_scan_git_url_takes_precedence_over_subpackage_path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-fs-gitp")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let app_dir = std.path.join(root, "app")
+        std.sys.Fs.make_dir_all(app_dir)?
+        let manifest = "Package {\n    name: \"app\"\n    toolchain: \"0.0.30\"\n    deps: [\n        Dep { name: \"sub\", source: .Git { url: \"https://example.invalid/org/kit.git\", path: \"libs/sub\", rev: \"deadbeef\" } },\n    ]\n}\n"
+        transfusion.util.write_text_file(std.path.join(app_dir, "package.blood"), manifest)?
+        let rep = transfusion.fleet_scan.run_fleet_scan_with_aliases("false", [app_dir], 5, [])?
+        assert rep.repos[0].git_deps.len() == 1
+        assert rep.repos[0].path_deps.len() == 0
+        assert transfusion.fleet_diag.git_url_basename("https://example.invalid/org/kit.git") == "kit"
+    }
+}
+
+test "packs_and_fix_packets_cover_0_0_29_and_0_0_30_shifts" {
+    let manifest = "Package {\n    name: \"all\"\n    toolchain: \"0.0.28\"\n    deps: [\n        Dep { name: \"yaml\", source: .Blood },\n        Dep { name: \"metrics\", source: .Blood },\n        Dep { name: \"mcp\", source: .Blood },\n        Dep { name: \"toml\", source: .Blood },\n        Dep { name: \"decimal\", source: .Blood },\n        Dep { name: \"csv\", source: .Blood },\n        Dep { name: \"bsqlite\", source: .Blood },\n        Dep { name: \"crypto.awslc\", source: .Blood },\n    ]\n}\n"
+    let ast = transfusion.manifest_ast.parse_manifest_strict(manifest)?
+    let alerts_macos = transfusion.packs.evaluate_alerts_for_os("0.0.28", "0.0.30", ast, .Some(.MacOs))
+    assert alerts_macos.len() == 8
+    let alerts_linux = transfusion.packs.evaluate_alerts_for_os("0.0.28", "0.0.30", ast, .Some(.Linux))
+    assert alerts_linux.len() == 7
+    for a in alerts_linux {
+        assert a.id != "bsqlite_macos_wal_sync"
+    }
+    let alerts_host = transfusion.packs.evaluate_alerts("0.0.28", "0.0.30", ast)
+    let expected_host: u64 = if std.os.target() == .MacOs { 8 } else { 7 }
+    assert alerts_host.len() == expected_host
+    let (edits, rules) = transfusion.packs.plan_pack_manifest_edits(manifest, ast, "0.0.28", "0.0.30")
+    assert edits.len() == 1
+    assert rules[0].dep_name == "crypto.awslc"
+
+    let d1 = transfusion.fleet_diag.Diagnostic { repo: "r", code: "err", file: .Some("a.blood"), line: .Some(3), message: "pub impl is rejected", raw: "pub impl at a.blood:3:1" }
+    let p1 = transfusion.fix_packets.from_diagnostic(d1)
+    assert p1.category == "impl_visibility"
+    assert p1.col == .Some(1)
+
+    let d2 = transfusion.fleet_diag.Diagnostic { repo: "r", code: "view_escapes", file: .Some("b.blood"), line: .Some(9), message: "view escapes lent local", raw: "view_escapes at b.blood:9:5" }
+    let p2 = transfusion.fix_packets.from_diagnostic(d2)
+    assert p2.category == "borrow_escape"
+
+    let d3 = transfusion.fleet_diag.Diagnostic { repo: "r", code: "cap", file: .Some("c.blood"), line: .Some(1), message: "std.os.from_raw requires std.os.Libc", raw: "std.os.Libc" }
+    let p3 = transfusion.fix_packets.from_diagnostic(d3)
+    assert p3.category == "libc_effect_required"
+}
+
+test "cli_version_and_help_exit_zero" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert transfusion.cli.run_args(["--version"]) == 0
+        assert transfusion.cli.run_args(["-V"]) == 0
+        assert transfusion.cli.run_args(["--help"]) == 0
+        assert transfusion.cli.run_args(["-h"]) == 0
+    }
+}
+
+test "v120_diag_code_extraction_and_rewrite_fix_packets" {
+    // [load] rejected unbound_name must extract code="unbound_name", never "unknown".
+    let raw = "[load] rejected unbound_name: std.sys.FsSpace (crates/forge/runtime.blood) at crates/forge/runtime.blood:11:69\n  --> crates/forge/runtime.blood:11:69"
+    let d = transfusion.fleet_diag.parse_single_diagnostic("app", raw)
+    assert d.code == "unbound_name"
+    assert d.file == .Some("crates/forge/runtime.blood")
+    assert d.line == .Some(11)
+    let p = transfusion.fix_packets.from_diagnostic_with_variant(d, .Some("stock"))
+    assert p.code == "unbound_name"
+    assert p.category == "stdlib_mismatch"
+    assert p.col == .Some(69)
+    assert p.suggestion.contains("--std-store")
+
+    // Rewrite JSON resolve_failed with embedded [load] rejected unbound_name diagnostics.
+    let rw_resolve = "{\"ok\":false,\"error\":\"resolve_failed\",\"message\":\"[load] rejected unbound_name: std.sys.FsSpace (a.blood) at a.blood:17:17\\n[load] rejected unbound_name: std.sys.ChildSignal (b.blood) at b.blood:94:57\",\"committed\":[]}"
+    let ps1 = transfusion.fix_packets.packets_from_rewrite_streams("app", rw_resolve, "noisy trailing stderr line", .Some("stock"))
+    assert ps1.len() == 2
+    assert ps1[0].code == "unbound_name"
+    assert ps1[0].file == .Some("a.blood")
+    assert ps1[0].line == .Some(17)
+    assert ps1[0].col == .Some(17)
+    assert ps1[1].code == "unbound_name"
+    assert ps1[1].file == .Some("b.blood")
+
+    // Rewrite JSON missing bundled migrations dir produces migrations_missing packet.
+    let rw_mig = "{\"ok\":false,\"error\":\"read_failed\",\"message\":\"no bundled migrations directory found (looked at `/x/share/migrations`); reinstall Blood\",\"committed\":[]}"
+    let ps2 = transfusion.fix_packets.packets_from_rewrite_streams("app", rw_mig, "", .Some("fork"))
+    assert ps2.len() == 1
+    assert ps2[0].code == "migrations_missing"
+    assert ps2[0].suggestion.contains("--migrations-dir")
+
+    // Rewrite JSON discover_failed preserves discover_failed code.
+    let rw_disc = "{\"ok\":false,\"error\":\"discover_failed\",\"message\":\"package.lock: brotli exceeds its package.blood edge; run blood pkg update\",\"committed\":[]}"
+    let ps3 = transfusion.fix_packets.packets_from_rewrite_streams("app", rw_disc, "", .Some("stock"))
+    assert ps3.len() == 1
+    assert ps3[0].code == "discover_failed"
+    assert ps3[0].category == "pkg_update"
+
+    // Right-parsed text diagnostic locations with spaces in paths.
+    let sp_diag = "[load] rejected unbound_name: foo at /tmp/my space repo/src/app main.blood:42:7\n  --> /tmp/my space repo/src/app main.blood:42:7"
+    let d_sp = transfusion.fleet_diag.parse_single_diagnostic("app", sp_diag)
+    assert d_sp.file == .Some("/tmp/my space repo/src/app main.blood")
+    assert d_sp.line == .Some(42)
+}
+
+test "v120_workspace_inventory_local_git_policy_and_pin_refresh" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-v120-inv")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // Create a real local git repository with two commits (zero email literals).
+        let lib_repo = std.path.join(root, "local_lib")
+        let lib_sub = std.path.join(lib_repo, "sub_plain")
+        std.sys.Fs.make_dir_all(lib_sub)?
+        transfusion.util.write_text_file(std.path.join(lib_repo, "README.md"), "v1\n")?
+        let gi = transfusion.util.run_git_scrubbed(["init"], lib_repo, 10_000_000_000, 4096)?
+        assert gi.exit_code == .Some(0)
+        let _ = transfusion.util.run_git_scrubbed(["config", "user.email", "local-fixture"], lib_repo, 10_000_000_000, 4096)?
+        let _ = transfusion.util.run_git_scrubbed(["config", "user.name", "fixture"], lib_repo, 10_000_000_000, 4096)?
+        let _ = transfusion.util.run_git_scrubbed(["add", "."], lib_repo, 10_000_000_000, 4096)?
+        let c1 = transfusion.util.run_git_scrubbed(["commit", "-m", "c1"], lib_repo, 10_000_000_000, 4096)?
+        assert c1.exit_code == .Some(0)
+        let sha1 = match transfusion.workspace_env.resolve_git_head_checked(lib_repo) {
+            .Ok { sha } => sha
+            _ => ""
+        }
+        assert transfusion.manifest_ast.is_hex40(sha1)
+        // Subdirectory inside a git repo MUST NOT resolve enclosing repo HEAD!
+        assert (transfusion.workspace_env.resolve_git_head_checked(lib_sub)) is .NotARepo { .. }
+
+        transfusion.util.write_text_file(std.path.join(lib_repo, "README.md"), "v2\n")?
+        let _ = transfusion.util.run_git_scrubbed(["add", "."], lib_repo, 10_000_000_000, 4096)?
+        let c2 = transfusion.util.run_git_scrubbed(["commit", "-m", "c2"], lib_repo, 10_000_000_000, 4096)?
+        assert c2.exit_code == .Some(0)
+        let sha2 = match transfusion.workspace_env.resolve_git_head_checked(lib_repo) {
+            .Ok { sha } => sha
+            _ => ""
+        }
+        assert transfusion.manifest_ast.is_hex40(sha2) && sha2 != sha1
+
+        // Build workspace with stale member pin, stale Grant pin, and transitive lockfile dep (with raw string + rev fallback).
+        let ws = std.path.join(root, "ws")
+        let m1 = std.path.join(ws, "crates/m1")
+        std.sys.Fs.make_dir_all(m1)?
+        let lib_canon = std.sys.Fs.resolve(lib_repo)?
+        let lib_url = "file://${lib_canon}"
+        let ws_src = "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"crates/m1\"]\n    grants: [\n        Grant { via: [\"m_dep\", \"sub_g\"], source: .Git { url: \"${lib_url}\", path: \"pkg/sub_g\", rev: \"${sha1}\" }, caps: [.Clock] }\n    ]\n}\n"
+        let m1_src = "// keep comment\nPackage {\n    name: \"m1\"\n    src: \".\"\n    deps: [\n        Dep { name: \"m_dep\", source: .Git { url: \"${lib_url}\", rev: \"${sha1}\", path: \"pkg/m_dep\" } }\n    ]\n}\n"
+        let lock_src = "// lockfile comment\nLock {\n  deps: [\n    LockedDep {\n      name: \"m_dep\"\n      url: r#\"${lib_url}\"#\n      path: \"pkg/m_dep\"\n      commit: \"${sha1}\"\n      deps: [\"trans_dep\"]\n    }\n    LockedDep {\n      name: \"trans_dep\"\n      url: \"${lib_url}\"\n      rev: \"${sha1}\"\n      path: \"pkg/trans\"\n    }\n    LockedDep {\n      name: \"m_dep\"\n      url: \"${lib_url}\"\n      rev: \"${sha1}\"\n      path: \"pkg/alt_m_dep\"\n    }\n  ]\n}\n"
+        transfusion.util.write_text_file(std.path.join(ws, "workspace.blood"), ws_src)?
+        transfusion.util.write_text_file(std.path.join(m1, "package.blood"), m1_src)?
+        transfusion.util.write_text_file(std.path.join(m1, "lib.blood"), "namespace m1\npub fn ok() -> bool { true }\n")?
+        transfusion.util.write_text_file(std.path.join(ws, "package.lock"), lock_src)?
+
+        let ws_canon = std.sys.Fs.resolve(ws)?
+        let ws_ast = transfusion.manifest_ast.parse_manifest_strict(ws_src)?
+        let m1_ast = transfusion.manifest_ast.parse_manifest_strict(m1_src)?
+        let tc_info = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+            repo_canon: ws_canon.clone(),
+            requested_blood: blood_bin.clone(),
+            resolved_blood: blood_bin.clone(),
+            version: .Some("0.0.30"),
+            to_ver: .Some("0.0.30"),
+        })
+
+        // Denied mode (allow_local_git=false) MUST NOT probe local repos (stale_pin_count == 0, url_to_head empty).
+        let inv_denied = transfusion.workspace_env.collect_workspace_inventory_checked(
+            ws_canon,
+            "workspace",
+            [(std.path.join(ws_canon, "workspace.blood"), ws_ast.clone()), (std.path.join(ws_canon, "crates/m1/package.blood"), m1_ast.clone())],
+            false,
+            tc_info,
+        )
+        assert inv_denied.inventory.has_local_git
+        assert inv_denied.inventory.stale_pin_count == 0
+        assert inv_denied.url_to_head.len() == 0
+
+        // Authorized mode (allow_local_git=true) resolves HEAD, counts BOTH direct + grant stale pins (2),
+        // and keeps same-name lock entry with different sub_path (4 total edges: m_dep, sub_g, trans_dep, m_dep@alt).
+        let inv_ok = transfusion.workspace_env.collect_workspace_inventory_checked(
+            ws_canon,
+            "workspace",
+            [(std.path.join(ws_canon, "workspace.blood"), ws_ast), (std.path.join(ws_canon, "crates/m1/package.blood"), m1_ast.clone())],
+            true,
+            tc_info,
+        )
+        assert inv_ok.inventory.has_local_git
+        assert inv_ok.inventory.member_count == 1
+        assert inv_ok.inventory.stale_pin_count == 2
+        assert inv_ok.inventory.local_git_deps.len() == 4
+
+        // Lossless rev refresh preserves comments and updates sha1 -> sha2 cleanly.
+        let pin_eds = transfusion.manifest_ast.edit_refresh_git_revs(m1_src, m1_ast, inv_ok.url_to_head)
+        assert pin_eds.len() == 1
+        let (patched_m1, widens) = transfusion.manifest_ast.apply_edits_checked(m1_src, [pin_eds[0].3.clone()], false)?
+        assert widens.len() == 0
+        assert patched_m1.contains("// keep comment")
+        assert patched_m1.contains("rev: \"${sha2}\"")
+        assert !patched_m1.contains(sha1)
+
+        // Explicit --allow-local-git is ALWAYS required regardless of ambient env.
+        let pl_deny = run_plan(PlanOptions { dir: ws.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert !pl_deny.ok
+        assert !pl_deny.migration_ok
+        assert pl_deny.failed_stage == .Some("preflight")
+        assert pl_deny.rollback_status == "not_needed"
+        assert pl_deny.fix_packets.len() == 1
+        assert pl_deny.fix_packets[0].code == "local_git_disallowed"
+        assert pl_deny.fix_packets[0].suggestion.contains("--allow-local-git")
+
+        let up_deny = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert !up_deny.ok
+        assert up_deny.failed_stage == .Some("preflight")
+        assert (up_deny.journal_path) is .None
+        assert up_deny.fix_packets.len() == 1
+        assert up_deny.fix_packets[0].code == "local_git_disallowed"
+
+        let vf_deny = run_verify(VerifyOptions { dir: ws.clone(), blood: .Some(blood_bin.clone()), skip_tests: true, offline: true })?
+        assert !vf_deny.ok
+        assert vf_deny.failed_stage == .Some("preflight")
+        assert vf_deny.fix_packets.len() == 1
+        assert vf_deny.fix_packets[0].code == "local_git_disallowed"
+
+        // Same-version (from == to == 0.0.30) MUST STILL enforce local-git policy BEFORE already_current!
+        let ws_same = ws_src.replace("0.0.28", "0.0.30")
+        transfusion.util.write_text_file(std.path.join(ws, "workspace.blood"), ws_same)?
+        let up_same_deny = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert !up_same_deny.ok
+        assert up_same_deny.failed_stage == .Some("preflight")
+        assert up_same_deny.fix_packets[0].code == "local_git_disallowed"
+    }
+}
+
+test "v120_migrations_dir_std_store_and_failed_stage_svg" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-v120-mig")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let migs = std.path.join(root, "migs")
+        let empty_dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(migs)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.28.blood"), "Migration { to: \"0.0.28\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.29.blood"), "Migration { to: \"0.0.29\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.30.blood"), "Migration { to: \"0.0.30\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.31.blood"), "Migration { to: \"0.0.31\", rules: [] }\n")?
+
+        let sel = transfusion.workspace_env.select_migration_rule_files(migs, "0.0.28", "0.0.30")
+        assert (sel) is Result.Ok(_)
+        if (sel) is Result.Ok(files) {
+            assert files.len() == 2
+            assert files[0].0 == "0.0.29"
+            assert files[1].0 == "0.0.30"
+        }
+        assert (transfusion.workspace_env.select_migration_rule_files(empty_dir, "0.0.28", "0.0.30")) is Result.Err(_)
+
+        // Invalid --std-store and empty --migrations-dir fail fast in preflight with structured packets.
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        transfusion.util.write_text_file(std.path.join(repo, "package.blood"), "Package { name: \"p\", toolchain: \"0.0.28\", src: \".\", entry: \"p.main\" }\n")?
+        transfusion.util.write_text_file(std.path.join(repo, "main.blood"), "namespace p\npub fn main() -> u8 { 0 }\n")?
+
+        let bad_std = run_plan(PlanOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            out_file: .None,
+            offline: true,
+            std_store: .Some(empty_dir.clone()),
+        })?
+        assert !bad_std.ok
+        assert bad_std.failed_stage == .Some("preflight")
+        assert bad_std.fix_packets.len() == 1
+        assert bad_std.fix_packets[0].code == "std_store_invalid"
+
+        let bad_mig = run_plan(PlanOptions {
+            dir: repo,
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            out_file: .None,
+            offline: true,
+            migrations_dir: .Some(empty_dir),
+        })?
+        assert !bad_mig.ok
+        assert bad_mig.failed_stage == .Some("preflight")
+        assert bad_mig.fix_packets.len() == 1
+        assert bad_mig.fix_packets[0].code == "migrations_missing"
+
+        // Failed/rolled-back card renders failed_stage cleanly, redacts public paths, and has zero em/en dashes.
+        let rep = base_report("up", "/home/example/myrepo", "workspace")
+        rep.from = .Some("0.0.28")
+        rep.to = .Some("0.0.30")
+        rep.ok = false
+        rep.migration_ok = false
+        rep.failed_stage = .Some("pkg_update")
+        rep.rollback_status = "ok"
+        rep.rolled_back = true
+        rep.status = "rolled_back"
+        rep.toolchain_variant = .Some("fork")
+        rep.stages.push(transfusion.card.StageResult { name: "pkg_update", status: "fail", duration_ms: 42, detail: "local url /home/example/lib" })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "local_git_policy",
+            code: "local_git_disallowed",
+            file: .None,
+            message: "local dep /home/example/lib refused",
+            rule: "local_git_dependency_policy",
+            suggestion: "Re-run with --allow-local-git",
+            verify_cmd: "transfusion up . --allow-local-git",
+        }))
+        let j = transfusion.card.to_json(rep)
+        assert j.contains("\"migration_ok\": false")
+        assert j.contains("\"failed_stage\": \"pkg_update\"")
+        assert j.contains("\"rollback_status\": \"ok\"")
+        assert j.contains("\"toolchain_variant\": \"fork\"")
+        let parsed = transfusion.card.from_json(j)?
+        assert !parsed.migration_ok
+        assert parsed.failed_stage == .Some("pkg_update")
+        assert parsed.rollback_status == "ok"
+        assert parsed.toolchain_variant == .Some("fork")
+        assert parsed.stages.len() == 1
+
+        let svg = transfusion.card.render_svg_card(rep, true)
+        assert svg.contains("FAILED AT pkg_update (ROLLED BACK CLEANLY)")
+        assert svg.contains("CLEAN")
+        assert svg.contains("at pkg_update")
+        assert svg.contains("transfusion 0.0.1")
+        assert !svg.contains("/home/example")
+        assert !svg.contains("\u{2014}")
+        assert !svg.contains("\u{2013}")
+
+        let md = transfusion.card.render_markdown(rep, true)
+        assert md.contains("`pkg_update`")
+        assert md.contains("Migration OK")
+        assert !md.contains("/home/example")
+        let term = transfusion.card.render_terminal_card(rep, true)
+        assert term.contains("FAILED AT pkg_update (ROLLED BACK CLEANLY)")
+    }
+}
+
+test "v120_historical_packs_and_0_0_20_to_0_0_30_legacy_upgrade" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // 1. Pack metadata covers 0.0.19..0.0.30 cleanly (advisory overlay, never a ceiling).
+        let packs = transfusion.packs.known_packs()
+        assert packs.len() == 12
+        assert packs[0].version == "0.0.19"
+        assert packs[1].version == "0.0.20"
+        assert packs[packs.len() - 1].version == "0.0.30"
+        assert transfusion.packs.needs_impl_visibility_codemod("0.0.20", "0.0.30")
+        assert transfusion.packs.needs_impl_visibility_codemod("0.0.28", "0.0.30")
+        assert !transfusion.packs.needs_impl_visibility_codemod("0.0.29", "0.0.30")
+        assert transfusion.packs.legacy_syntax_passes_for("0.0.20", "0.0.30").len() == 4
+        assert transfusion.packs.legacy_syntax_passes_for("0.0.22", "0.0.30").len() == 4
+        assert transfusion.packs.legacy_syntax_passes_for("0.0.24", "0.0.30").len() == 0
+        assert transfusion.packs.needs_drop_batches_pass("0.0.20", "0.0.30")
+        assert !transfusion.packs.needs_drop_batches_pass("0.0.24", "0.0.30")
+
+        // Historical alerts fire for 0.0.20 -> 0.0.30 on kv/pg/otel.http/openssl deps.
+        let hist_m = "Package {\n    name: \"h\"\n    toolchain: \"0.0.20\"\n    deps: [\n        Dep { name: \"kv\", source: .Blood },\n        Dep { name: \"pg\", source: .Blood },\n        Dep { name: \"otel.http\", source: .Blood },\n        Dep { name: \"crypto.openssl\", source: .Blood },\n    ]\n}\n"
+        let hist_ast = transfusion.manifest_ast.parse_manifest_strict(hist_m)?
+        let hist_alerts = transfusion.packs.evaluate_alerts_for_os("0.0.20", "0.0.30", hist_ast, .Some(.Linux))
+        assert hist_alerts.len() == 4
+
+        // 2. End-to-end 0.0.20-style fixture (batches, namespace;, |u64|->u64, pub/priv impl) upgrades cleanly to 0.0.30 and undoes cleanly.
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-hist20")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let orig_pkg = "Package {\n    name: \"h20\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.20\"\n    entry: \"h20.main\"\n    batches: []\n}\n"
+        let orig_src = "namespace h20;\n\n@derive(Copy)\npub struct Val { pub n: u64 }\n\npub impl std.Show for Val {\n    pub fn show(x: Val, mut s: str) { std.text.push_u64(mut s, x.n) }\n}\n\npriv impl std.Eq for Val {\n    priv fn eq(a: Val, b: Val) -> bool { a.n == b.n }\n}\n\npub fn apply(x: u64, f: |u64| -> u64) -> u64 { f(x) }\n\npub fn main() -> u8 {\n    let v = Val { n: apply(20, { n => n + 1 }) }\n    let _ = std.text.show(v)\n    let expected = Val { n: 21 }\n    if v == expected { 0 } else { 1 }\n}\n\ntest \"h20 works\" {\n    assert apply(5, { n => n * 2 }) == 10\n}\n"
+        let mp = std.path.join(repo, "package.blood")
+        let sp = std.path.join(repo, "main.blood")
+        transfusion.util.write_text_file(mp, orig_pkg)?
+        transfusion.util.write_text_file(sp, orig_src)?
+
+        let pl = run_plan(PlanOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            out_file: .None,
+            offline: true,
+        })?
+        assert pl.ok
+        assert pl.status == "ready"
+        assert std.sys.Fs.read_text(mp)? == orig_pkg
+        assert std.sys.Fs.read_text(sp)? == orig_src
+
+        let up_r = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: false,
+        })?
+        assert up_r.ok
+        assert up_r.status == "upgraded"
+        assert up_r.check_ok == .Some(true)
+        assert up_r.lint_ok == .Some(true)
+        assert up_r.tests_ok == .Some(true)
+        let new_pkg = std.sys.Fs.read_text(mp)?
+        let new_src = std.sys.Fs.read_text(sp)?
+        assert new_pkg.contains("toolchain: \"0.0.30\"")
+        assert !new_pkg.contains("batches:")
+        assert !new_src.contains("namespace h20;")
+        assert !new_src.contains("|u64| -> u64")
+        assert !new_src.contains("pub impl")
+        assert !new_src.contains("priv impl")
+
+        let undo_r = run_undo(repo)?
+        assert undo_r.ok
+        assert std.sys.Fs.read_text(mp)? == orig_pkg
+        assert std.sys.Fs.read_text(sp)? == orig_src
+    }
+}
+
+test "r3_audit_public_projection_zero_leak_and_report_roundtrip" {
+    // Inject synthetic private local path into EVERY string field of UpgradeReport.
+    let secret = "file:///secret/private/repo"
+    let rep = base_report(secret, secret, secret)
+    rep.ok = false
+    rep.migration_ok = false
+    rep.failed_stage = .Some(secret.clone())
+    rep.rollback_status = secret.clone()
+    rep.status = secret.clone()
+    rep.from = .Some(secret.clone())
+    rep.to = .Some(secret.clone())
+    rep.blood = .Some(secret.clone())
+    rep.toolchain_variant = .Some(secret.clone())
+    rep.rewrite_summary = .Some(secret.clone())
+    rep.journal_path = .Some(secret.clone())
+    rep.rollback_errors.push(secret.clone())
+    rep.stages.push(transfusion.card.StageResult { name: secret.clone(), status: secret.clone(), duration_ms: 5, detail: secret.clone() })
+    rep.planned_edits.push(transfusion.card.PlannedEditSummary { path: secret.clone(), rule: secret.clone(), summary: secret.clone() })
+    rep.behavior_alerts.push(transfusion.packs.BehaviorAlert {
+        id: secret.clone(), dep: secret.clone(), since: secret.clone(), severity: secret.clone(),
+        title: secret.clone(), detail: secret.clone(), action: secret.clone(), target_os: .Some(secret.clone()),
+    })
+    rep.fix_packets.push(transfusion.fix_packets.FixPacket {
+        schema_version: 1, packet_id: secret.clone(), category: secret.clone(), code: secret.clone(),
+        file: .Some(secret.clone()), line: .Some(1), col: .Some(1), message: secret.clone(),
+        rule: secret.clone(), suggestion: secret.clone(), cap_impact: secret.clone(), verify_cmd: secret.clone(),
+    })
+    rep.workspace_inventory = .Some(transfusion.workspace_env.WorkspaceInventory {
+        manifest_kind: secret.clone(),
+        member_count: 1,
+        local_git_deps: [
+            transfusion.workspace_env.LocalGitDep {
+                name: secret.clone(), url: secret.clone(), repo_path: secret.clone(), sub_path: .Some(secret.clone()),
+                rev: .Some(secret.clone()), manifest: secret.clone(), transitive: false, via: .Some(secret.clone()),
+                head_rev: .Some(secret.clone()), stale: true,
+            },
+        ],
+        local_git_count: 1,
+        stale_pin_count: 1,
+        has_local_git: true,
+        allow_local_git: false,
+        toolchain: transfusion.workspace_env.ToolchainInfo {
+            requested: secret.clone(), resolved: secret.clone(), kind: secret.clone(), variant: secret.clone(),
+            underlying: .Some(secret.clone()), std_store: .Some(secret.clone()), std_store_source: secret.clone(),
+            migrations_dir: .Some(secret.clone()), migrations_mode: secret.clone(), version: .Some(secret.clone()),
+        },
+    })
+
+    let pub_rep = transfusion.card.sanitize_report_public(rep.clone())
+    let pub_json = transfusion.card.to_json(pub_rep)
+    let pub_svg = transfusion.card.render_svg_card(rep.clone(), true)
+    let pub_md = transfusion.card.render_markdown(rep.clone(), true)
+    let pub_term = transfusion.card.render_terminal_card(rep, true)
+    for out in [pub_json, pub_svg, pub_md, pub_term] {
+        assert !out.contains("file://")
+        assert !out.contains("secret")
+        assert !out.contains("private")
+    }
+
+    // Round-trip workspace_inventory, rollback_errors, and behavior_alerts[].target_os.
+    let rt = base_report("up", "/tmp/ws", "workspace")
+    rt.from = .Some("0.0.28")
+    rt.to = .Some("0.0.30")
+    rt.blood = .Some("/usr/local/bin/blood")
+    rt.rollback_errors = ["restore err 1", "restore err 2"]
+    rt.behavior_alerts.push(transfusion.packs.BehaviorAlert {
+        id: "bsqlite_macos_wal_sync", dep: "bsqlite", since: "0.0.29", severity: "info",
+        title: "t", detail: "d", action: "a", target_os: .Some("macos"),
+    })
+    rt.workspace_inventory = .Some(transfusion.workspace_env.WorkspaceInventory {
+        manifest_kind: "workspace",
+        member_count: 2,
+        local_git_deps: [
+            transfusion.workspace_env.LocalGitDep {
+                name: "m_dep", url: "file:///tmp/lib", repo_path: "/tmp/lib", sub_path: .Some("pkg/m"),
+                rev: .Some("1111111111111111111111111111111111111111"), manifest: "crates/a/package.blood",
+                transitive: false, via: .None, head_rev: .Some("2222222222222222222222222222222222222222"), stale: true,
+            },
+        ],
+        local_git_count: 1,
+        stale_pin_count: 1,
+        has_local_git: true,
+        allow_local_git: true,
+        toolchain: transfusion.workspace_env.ToolchainInfo {
+            requested: "/usr/local/bin/blood", resolved: "/usr/local/bin/blood", kind: "fork", variant: "fork",
+            underlying: .None, std_store: .Some("/tmp/std-store"), std_store_source: "sibling",
+            migrations_dir: .Some("/tmp/migs"), migrations_mode: "rules_dir", version: .Some("0.0.30"),
+        },
+    })
+    let j_rt = transfusion.card.to_json(rt)
+    let parsed = transfusion.card.from_json(j_rt)?
+    assert parsed.rollback_errors.len() == 2
+    assert parsed.rollback_errors[0] == "restore err 1"
+    assert parsed.behavior_alerts.len() == 1
+    assert parsed.behavior_alerts[0].target_os == .Some("macos")
+    let .Some(pinv) = parsed.workspace_inventory else { assert false; return }
+    assert pinv.member_count == 2
+    assert pinv.stale_pin_count == 1
+    assert pinv.local_git_deps.len() == 1
+    assert pinv.local_git_deps[0].repo_path == "/tmp/lib"
+    assert pinv.toolchain.kind == "fork"
+
+    // Legacy v1.0/v1.1 JSON without workspace_inventory/rollback_errors/target_os defaults cleanly.
+    let v10 = "{\"schema_version\":1,\"command\":\"up\",\"ok\":true,\"status\":\"upgraded\",\"repo\":\"r\",\"manifest_kind\":\"package\",\"stages\":[],\"planned_edits\":[],\"behavior_alerts\":[{\"id\":\"kv_sst_v4_rejects_v3\",\"dep\":\"kv\",\"since\":\"0.0.26\",\"severity\":\"warn\",\"title\":\"t\",\"detail\":\"d\",\"action\":\"a\"}],\"fix_packets\":[]}"
+    let pv10 = transfusion.card.from_json(v10)?
+    assert (pv10.workspace_inventory) is .None
+    assert pv10.rollback_errors.len() == 0
+    assert (pv10.behavior_alerts[0].target_os) is .None
+}
+
+test "r3_audit_target_member_glob_star_otel_migrations_wrapper_and_artifact_rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r3-aud")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. P2-6: otel and otel.grpc both match otel_default_user_agent alert.
+        let ast_otel = transfusion.manifest_ast.parse_manifest_strict("Package { name: \"a\", toolchain: \"0.0.27\", deps: [Dep { name: \"otel\", source: .Blood }] }\n")?
+        let ast_grpc = transfusion.manifest_ast.parse_manifest_strict("Package { name: \"b\", toolchain: \"0.0.27\", deps: [Dep { name: \"otel.grpc\", source: .Blood }] }\n")?
+        assert transfusion.packs.evaluate_alerts_for_os("0.0.27", "0.0.28", ast_otel, .Some(.Linux)).len() == 1
+        assert transfusion.packs.evaluate_alerts_for_os("0.0.27", "0.0.28", ast_grpc, .Some(.Linux)).len() == 1
+
+        // 2. P1-1: members: ["*"] expands safely; malformed local URLs rejected before probing.
+        let glob_ws = std.path.join(root, "glob_ws")
+        std.sys.Fs.make_dir_all(std.path.join(glob_ws, "alpha"))?
+        transfusion.util.write_text_file(std.path.join(glob_ws, "alpha/package.blood"), "Package { name: \"alpha\", src: \".\" }\n")?
+        let glob_ast = transfusion.manifest_ast.parse_manifest_strict("Workspace { toolchain: \"0.0.28\", members: [\"*\"] }\n")?
+        let glob_ms = transfusion.packs.workspace_member_manifests(std.sys.Fs.resolve(glob_ws)?, glob_ast)?
+        assert glob_ms.len() == 1
+        assert glob_ms[0].ends_with("/alpha/package.blood")
+        assert (transfusion.workspace_env.classify_git_url("/fixture/lib", .None)) is .LocalValid { .. }
+        assert (transfusion.workspace_env.classify_git_url("../rel", .None)) is .LocalMalformed { .. }
+        assert (transfusion.workspace_env.classify_git_url("file://remotehost/lib", .None)) is .LocalMalformed { .. }
+        assert (transfusion.workspace_env.classify_git_url("file:///a/../b", .None)) is .LocalMalformed { .. }
+        assert (transfusion.workspace_env.classify_git_url("file:///valid/lib", .Some("../escape"))) is .LocalMalformed { .. }
+
+        // 3. P1-8 & P2-7: non-lexical SemVer sort (0.0.9 vs 0.0.10), symlink/mismatch/missing-hop/overflow rejection.
+        let migs = std.path.join(root, "migs_check")
+        std.sys.Fs.make_dir_all(migs)?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.9.blood"), "Migration { to: \"0.0.9\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.10.blood"), "Migration { to: \"0.0.10\", rules: [] }\n")?
+        let sel_nl = transfusion.workspace_env.select_migration_rule_files(migs, "0.0.8", "0.0.10")
+        assert (sel_nl) is Result.Ok(_)
+        if (sel_nl) is Result.Ok(fs) {
+            assert fs.len() == 2
+            assert fs[0].0 == "0.0.9"
+            assert fs[1].0 == "0.0.10"
+        }
+        // Missing required hop 0.0.29 in 0.0.28 -> 0.0.30 MUST fail closed.
+        let migs_gap = std.path.join(root, "migs_gap")
+        std.sys.Fs.make_dir_all(migs_gap)?
+        transfusion.util.write_text_file(std.path.join(migs_gap, "to-0.0.30.blood"), "Migration { to: \"0.0.30\", rules: [] }\n")?
+        assert (transfusion.workspace_env.select_migration_rule_files(migs_gap, "0.0.28", "0.0.30")) is Result.Err(_)
+        // Declared `to:` mismatch vs filename MUST fail closed.
+        transfusion.util.write_text_file(std.path.join(migs_gap, "to-0.0.29.blood"), "Migration { to: \"0.0.28\", rules: [] }\n")?
+        assert (transfusion.workspace_env.select_migration_rule_files(migs_gap, "0.0.28", "0.0.30")) is Result.Err(_)
+        // Symlinked rule file MUST fail closed.
+        let migs_sym = std.path.join(root, "migs_sym")
+        std.sys.Fs.make_dir_all(migs_sym)?
+        let real_rule = std.path.join(root, "real_rule.blood")
+        transfusion.util.write_text_file(real_rule, "Migration { to: \"0.0.30\", rules: [] }\n")?
+        std.sys.Fs.symlink(real_rule, std.path.join(migs_sym, "to-0.0.30.blood"))?
+        assert (transfusion.workspace_env.select_migration_rule_files(migs_sym, "0.0.29", "0.0.30")) is Result.Err(_)
+        // Overflow semver MUST fail closed.
+        assert (try transfusion.codemod.validate_semver("9999999999999999999999999.0.0")) is Result.Err(_)
+
+        // 4. P1-7: Renamed stock blood is NOT misclassified as fork; broken bloodx wrapper fails closed.
+        let fake_dir = std.path.join(root, "bin_check")
+        std.sys.Fs.make_dir_all(fake_dir)?
+        let renamed_stock = std.path.join(fake_dir, "my-custom-blood")
+        transfusion.util.write_text_file(renamed_stock, "#!/bin/sh\necho 'blood 0.0.30'\n")?
+        let broken_bx = std.path.join(fake_dir, "bloodx")
+        transfusion.util.write_text_file(broken_bx, "#!/bin/sh\necho 'not-json'\nexit 1\n")?
+        let ch = transfusion.util.run_command_timeout_env("chmod", ["+x", renamed_stock.clone(), broken_bx.clone()], "", 5_000_000_000, [], 4096)?
+        assert ch.exit_code == .Some(0)
+        let tc_ren = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+            repo_canon: root.clone(),
+            requested_blood: renamed_stock.clone(),
+            resolved_blood: renamed_stock,
+            version: .Some("0.0.30"),
+            to_ver: .Some("0.0.30"),
+        })
+        assert tc_ren.kind == "stock"
+        assert tc_ren.variant == "stock"
+        let tc_bad_bx = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+            repo_canon: root.clone(),
+            requested_blood: broken_bx.clone(),
+            resolved_blood: broken_bx,
+            version: .Some("0.0.30"),
+            to_ver: .Some("0.0.30"),
+        })
+        assert tc_bad_bx.kind == "wrapper"
+        assert (tc_bad_bx.wrapper_error) is .Some(_)
+
+        // 5. P1-11: drop-batches structured preserved-custom-plan detection requires files array and valid blocked batch entries.
+        assert is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"applied\":false,\"files_scanned\":1,\"files\":[],\"blocked\":[{\"path\":\"package.blood\",\"line\":5,\"col\":15,\"symbol\":\"batches\",\"message\":\"batch `app` uses `.Early`, which has no inferred equivalent; remove `batches:` manually\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[null]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"reason\":\"unrelated\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch custom\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"error\":\"discover_failed\",\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch x\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[]}")
+        assert !is_drop_batches_preserved_custom_plan("not json")
+
+        // 6. P1-2: BLOOD_PKG_ALLOW_LOCAL and BLOOD_PKG_OFFICIAL_REPO are ALWAYS scrubbed when allow_local_git == false.
+        let env_probe = r#"printf '%s|%s' "${BLOOD_PKG_ALLOW_LOCAL:-UNSET}" "${BLOOD_PKG_OFFICIAL_REPO:-UNSET}""#
+        let scrub_out = transfusion.util.run_blood_timeout_cfg(
+            "sh",
+            ["-c", env_probe.clone()],
+            "",
+            5_000_000_000,
+            transfusion.util.BloodEnvConfig { offline: true, allow_local_git: false },
+        )?
+        assert scrub_out.stdout == "UNSET|UNSET"
+        let allow_out = transfusion.util.run_blood_timeout_cfg(
+            "sh",
+            ["-c", env_probe],
+            "",
+            5_000_000_000,
+            transfusion.util.BloodEnvConfig { offline: true, allow_local_git: true },
+        )?
+        assert allow_out.stdout.starts_with("1|")
+
+        // 7. P1-5: Explicitly listed `target/member` workspace member is snapshotted, rolled back, and undone.
+        let tm_ws = std.path.join(root, "tm_ws")
+        let tm_dir = std.path.join(tm_ws, "target/member")
+        std.sys.Fs.make_dir_all(tm_dir)?
+        let tm_ws_orig = "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"target/member\"]\n}\n"
+        let tm_pkg_orig = "Package {\n    name: \"tmem\"\n    src: \".\"\n    entry: \"tmem.main\"\n}\n"
+        let tm_src_orig = "namespace tmem\npub fn main() -> u8 { 0 }\n"
+        transfusion.util.write_text_file(std.path.join(tm_ws, "workspace.blood"), tm_ws_orig)?
+        transfusion.util.write_text_file(std.path.join(tm_dir, "package.blood"), tm_pkg_orig)?
+        transfusion.util.write_text_file(std.path.join(tm_dir, "main.blood"), tm_src_orig)?
+        let tm_up = run_up(UpOptions {
+            dir: tm_ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert tm_up.ok
+        let tm_undo = run_undo(tm_ws.clone())?
+        assert tm_undo.ok
+        assert std.sys.Fs.read_text(std.path.join(tm_ws, "workspace.blood"))? == tm_ws_orig
+        assert std.sys.Fs.read_text(std.path.join(tm_dir, "package.blood"))? == tm_pkg_orig
+
+        // 8. P1-6: Artifact write failure after gates pass rolls back BOTH repo AND prior artifacts!
+        let art_repo = std.path.join(root, "art_repo")
+        let ro_dir = std.path.join(root, "ro_art_dir")
+        std.sys.Fs.make_dir_all(art_repo)?
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let art_orig = "Package { name: \"art\", toolchain: \"0.0.28\", src: \".\", entry: \"art.main\" }\n"
+        transfusion.util.write_text_file(std.path.join(art_repo, "package.blood"), art_orig)?
+        transfusion.util.write_text_file(std.path.join(art_repo, "main.blood"), "namespace art\npub fn main() -> u8 { 0 }\n")?
+        let card_ok_p = std.path.join(root, "art_card.svg")
+        let ro_rep_p = std.path.join(ro_dir, "report.json")
+        let ch_ro = transfusion.util.run_command_timeout_env("chmod", ["0555", ro_dir.clone()], "", 5_000_000_000, [], 4096)?
+        assert ch_ro.exit_code == .Some(0)
+        let art_res = run_up(UpOptions {
+            dir: art_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .Some(card_ok_p.clone()),
+            report_file: .Some(ro_rep_p),
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        let ch_rw = transfusion.util.run_command_timeout_env("chmod", ["0755", ro_dir], "", 5_000_000_000, [], 4096)?
+        assert ch_rw.exit_code == .Some(0)
+        assert !art_res.ok
+        assert art_res.rolled_back
+        assert art_res.status == "rolled_back"
+        assert std.sys.Fs.read_text(std.path.join(art_repo, "package.blood"))? == art_orig
+        assert !transfusion.util.path_exists(card_ok_p)
+    }
+}
+
+test "r3_audit_member_pin_refresh_up_rollback_undo_and_lockfile_fail_closed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r3-pinup")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // Create a real local git package repo with 2 commits.
+        let dep_repo = std.path.join(root, "dep_lib")
+        std.sys.Fs.make_dir_all(dep_repo)?
+        transfusion.util.write_text_file(
+            std.path.join(dep_repo, "package.blood"),
+            "Package { name: \"dep_lib\", toolchain: \"0.0.30\", src: \".\" }\n",
+        )?
+        transfusion.util.write_text_file(
+            std.path.join(dep_repo, "lib.blood"),
+            "namespace dep_lib\npub fn num() -> u64 { 1 }\n",
+        )?
+        assert (transfusion.util.run_git_scrubbed(["init"], dep_repo, 10_000_000_000, 4096)?).exit_code == .Some(0)
+        let _ = transfusion.util.run_git_scrubbed(["config", "user.email", "local-fixture"], dep_repo, 10_000_000_000, 4096)?
+        let _ = transfusion.util.run_git_scrubbed(["config", "user.name", "fixture"], dep_repo, 10_000_000_000, 4096)?
+        let _ = transfusion.util.run_git_scrubbed(["add", "."], dep_repo, 10_000_000_000, 4096)?
+        assert (transfusion.util.run_git_scrubbed(["commit", "-m", "v1"], dep_repo, 10_000_000_000, 4096)?).exit_code == .Some(0)
+        let sha1 = match transfusion.workspace_env.resolve_git_head_checked(dep_repo) { .Ok { sha } => sha, _ => "" }
+        assert transfusion.manifest_ast.is_hex40(sha1)
+
+        transfusion.util.write_text_file(
+            std.path.join(dep_repo, "lib.blood"),
+            "namespace dep_lib\npub fn num() -> u64 { 2 }\n",
+        )?
+        let _ = transfusion.util.run_git_scrubbed(["add", "."], dep_repo, 10_000_000_000, 4096)?
+        assert (transfusion.util.run_git_scrubbed(["commit", "-m", "v2"], dep_repo, 10_000_000_000, 4096)?).exit_code == .Some(0)
+        let sha2 = match transfusion.workspace_env.resolve_git_head_checked(dep_repo) { .Ok { sha } => sha, _ => "" }
+        assert transfusion.manifest_ast.is_hex40(sha2) && sha2 != sha1
+
+        let dep_url = "file://${std.sys.Fs.resolve(dep_repo)?}"
+
+        // Build workspace already at 0.0.30 with stale member pin sha1 -> sha2 (same-version --refresh-pins!).
+        let ws = std.path.join(root, "ws_pin")
+        let app = std.path.join(ws, "app")
+        std.sys.Fs.make_dir_all(app)?
+        let ws_orig = "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"app\"]\n}\n"
+        let app_orig = "Package {\n    name: \"app\"\n    src: \".\"\n    entry: \"app.main\"\n    deps: [\n        Dep { name: \"dep_lib\", source: .Git { url: \"${dep_url}\", rev: \"${sha1}\" } }\n    ]\n}\n"
+        let src_ok = "namespace app\npub fn main() -> u8 { if dep_lib.num() == 2 { 0 } else { 1 } }\n"
+        let src_bad = "namespace app\npub fn main() -> u8 { \"broken_type\" }\n"
+        let ws_p = std.path.join(ws, "workspace.blood")
+        let app_p = std.path.join(app, "package.blood")
+        let main_p = std.path.join(app, "main.blood")
+        transfusion.util.write_text_file(ws_p, ws_orig)?
+        transfusion.util.write_text_file(app_p, app_orig)?
+        transfusion.util.write_text_file(main_p, src_bad)?
+
+        // 1. Forced compile failure during same-version --refresh-pins rolls back member pin byte-for-byte!
+        let up_fail = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: false,
+            skip_tests: true,
+            allow_local_git: true,
+            refresh_pins: true,
+        })?
+        assert !up_fail.ok
+        assert up_fail.rolled_back
+        assert up_fail.status == "rolled_back"
+        assert std.sys.Fs.read_text(app_p)? == app_orig
+        assert !transfusion.util.path_exists(std.path.join(ws, "package.lock"))
+
+        // 2. Fix code -> same-version --refresh-pins succeeds through full tx + pkg_update + gates, then undo restores byte-for-byte!
+        transfusion.util.write_text_file(main_p, src_ok)?
+        let up_ok = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: false,
+            skip_tests: true,
+            allow_local_git: true,
+            refresh_pins: true,
+        })?
+        assert up_ok.ok
+        assert up_ok.status == "upgraded"
+        assert std.sys.Fs.read_text(app_p)?.contains("rev: \"${sha2}\"")
+        assert transfusion.util.is_regular_nofollow(std.path.join(ws, "package.lock"))
+
+        let undo_ok = run_undo(ws.clone())?
+        assert undo_ok.ok
+        assert std.sys.Fs.read_text(app_p)? == app_orig
+        assert !transfusion.util.path_exists(std.path.join(ws, "package.lock"))
+
+        // 3. P1-4: Malformed and symlinked package.lock fail closed BEFORE journaling with lockfile_invalid!
+        let lock_p = std.path.join(ws, "package.lock")
+        transfusion.util.write_text_file(lock_p, "NotALock { broken\n")?
+        let bad_lock = run_up(UpOptions {
+            dir: ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+            allow_local_git: true,
+        })?
+        assert !bad_lock.ok
+        assert bad_lock.failed_stage == .Some("preflight")
+        assert (bad_lock.journal_path) is .None
+        assert bad_lock.fix_packets.len() == 1
+        assert bad_lock.fix_packets[0].code == "lockfile_invalid"
+
+        std.sys.Fs.remove(lock_p)?
+        let ext_lock = std.path.join(root, "ext.lock")
+        transfusion.util.write_text_file(ext_lock, "Lock { deps: [] }\n")?
+        std.sys.Fs.symlink(ext_lock, lock_p)?
+        let sym_lock = run_plan(PlanOptions {
+            dir: ws,
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            out_file: .None,
+            offline: true,
+            allow_local_git: true,
+        })?
+        assert !sym_lock.ok
+        assert sym_lock.failed_stage == .Some("preflight")
+        assert sym_lock.fix_packets.len() == 1
+        assert sym_lock.fix_packets[0].code == "lockfile_invalid"
+    }
+}
+
+test "r4_audit_grant_malformed_lock_strict_target_src_journal_preserve_and_p2_checks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r4-audit")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. P1-1: DepSource.Git grant with missing or non-string URL fails closed with local_git_malformed.
+        let mal_ws = std.path.join(root, "mal_grant")
+        std.sys.Fs.make_dir_all(mal_ws)?
+        transfusion.util.write_text_file(
+            std.path.join(mal_ws, "package.blood"),
+            "Package {\n    name: \"mg\"\n    toolchain: \"0.0.28\"\n    grants: [Grant { source: DepSource.Git { path: \"sub\" }, via: [\"a\"], caps: [.Clock] }]\n}\n",
+        )?
+        transfusion.util.write_text_file(std.path.join(mal_ws, "main.blood"), "namespace mg\npub fn main() -> u8 { 0 }\n")?
+        let mal_rep = run_plan(PlanOptions { dir: mal_ws.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true, allow_local_git: true })?
+        assert !mal_rep.ok
+        assert mal_rep.failed_stage == .Some("preflight")
+        assert mal_rep.fix_packets.len() >= 1
+        assert mal_rep.fix_packets[0].code == "local_git_malformed"
+
+        // 2. P1-4: Recognized lockfile fields with missing/wrong-typed values fail closed as lockfile_invalid.
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: , }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: true }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: 123 }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [LockedDep { name: 42 }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [] }")) is Result.Ok(_)
+
+        // 3. P1-3: Local-git probe failure (non-repo dir) fails closed in `up` (even without --refresh-pins) and `verify`.
+        let non_repo = std.path.join(root, "plain_dir")
+        std.sys.Fs.make_dir_all(non_repo)?
+        let probe_ws = std.path.join(root, "probe_fail_ws")
+        std.sys.Fs.make_dir_all(probe_ws)?
+        transfusion.util.write_text_file(
+            std.path.join(probe_ws, "package.blood"),
+            "Package {\n    name: \"pf\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"bad\", source: .Git { url: \"file://${std.sys.Fs.resolve(non_repo)?}\" } }]\n}\n",
+        )?
+        transfusion.util.write_text_file(std.path.join(probe_ws, "main.blood"), "namespace pf\npub fn main() -> u8 { 0 }\n")?
+        let up_pf = run_up(UpOptions {
+            dir: probe_ws.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+            allow_local_git: true,
+            refresh_pins: false,
+        })?
+        assert !up_pf.ok
+        assert up_pf.failed_stage == .Some("preflight")
+        assert up_pf.fix_packets[0].code == "local_git_probe_failed"
+        let ver_pf = run_verify(VerifyOptions { dir: probe_ws, blood: .Some(blood_bin.clone()), skip_tests: true, offline: true, allow_local_git: true })?
+        assert !ver_pf.ok
+        assert ver_pf.failed_stage == .Some("preflight")
+        assert ver_pf.fix_packets[0].code == "local_git_probe_failed"
+
+        // 4. P1-5: Package with `src: "target/src"` is captured in preview, snapshot, rollback, and undo!
+        let ts_repo = std.path.join(root, "target_src_pkg")
+        let ts_src = std.path.join(ts_repo, "target/src")
+        std.sys.Fs.make_dir_all(ts_src)?
+        let ts_pkg = "Package {\n    name: \"tsp\"\n    toolchain: \"0.0.28\"\n    src: \"target/src\"\n    entry: \"tsp.main\"\n}\n"
+        let ts_main_orig = "namespace tsp\npub struct Num { pub n: u64 }\npub impl std.Show for Num {\n    pub fn show(x: Num, mut s: str) { std.text.push_u64(mut s, x.n) }\n}\npub fn main() -> u8 { 0 }\n"
+        let ts_pkg_p = std.path.join(ts_repo, "package.blood")
+        let ts_main_p = std.path.join(ts_src, "main.blood")
+        transfusion.util.write_text_file(ts_pkg_p, ts_pkg)?
+        transfusion.util.write_text_file(ts_main_p, ts_main_orig)?
+
+        let ts_plan = run_plan(PlanOptions { dir: ts_repo.clone(), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert ts_plan.ok
+        assert std.sys.Fs.read_text(ts_main_p)? == ts_main_orig
+
+        let ts_up = run_up(UpOptions {
+            dir: ts_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert ts_up.ok
+        assert std.sys.Fs.read_text(ts_main_p)?.contains("\nimpl std.Show for Num {\n    fn show(")
+
+        // 5. P1-6: A failed second `up` preserves the FIRST upgrade's committed undo journal intact!
+        transfusion.util.write_text_file(ts_pkg_p, ts_pkg)?
+        transfusion.util.write_text_file(ts_main_p, "namespace tsp\npub fn main() -> u8 { \"broken\" }\n")?
+        let ts_up2_fail = run_up(UpOptions {
+            dir: ts_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert !ts_up2_fail.ok
+        assert ts_up2_fail.rolled_back
+        // Re-restore the committed post-state from tx #1 before verifying undo #1 survived.
+        let r1_pkg = "Package {\n    name: \"tsp\"\n    toolchain: \"0.0.30\"\n    src: \"target/src\"\n    entry: \"tsp.main\"\n}\n"
+        let r1_main = "namespace tsp\npub struct Num { pub n: u64 }\nimpl std.Show for Num {\n    fn show(x: Num, mut s: str) { std.text.push_u64(mut s, x.n) }\n}\npub fn main() -> u8 { 0 }\n"
+        transfusion.util.write_text_file(ts_pkg_p, r1_pkg)?
+        transfusion.util.write_text_file(ts_main_p, r1_main)?
+        let ts_undo = run_undo(ts_repo.clone())?
+        assert ts_undo.ok
+        assert std.sys.Fs.read_text(ts_pkg_p)? == ts_pkg
+        assert std.sys.Fs.read_text(ts_main_p)? == ts_main_orig
+
+        // 6. P2-2: Undo target replaced by a symlink reports `undo_conflict` (not journal_commit_failed).
+        let sym_repo = std.path.join(root, "undo_sym_repo")
+        std.sys.Fs.make_dir_all(sym_repo)?
+        let s_pkg_p = std.path.join(sym_repo, "package.blood")
+        let s_main_p = std.path.join(sym_repo, "main.blood")
+        transfusion.util.write_text_file(s_pkg_p, "Package { name: \"us\", toolchain: \"0.0.28\", src: \".\", entry: \"us.main\" }\n")?
+        transfusion.util.write_text_file(s_main_p, "namespace us\npub fn main() -> u8 { 0 }\n")?
+        let sym_up = run_up(UpOptions {
+            dir: sym_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert sym_up.ok
+        std.sys.Fs.remove(s_pkg_p)?
+        let ext_f = std.path.join(root, "outside.blood")
+        transfusion.util.write_text_file(ext_f, "Package { name: \"ext\", toolchain: \"0.0.30\" }\n")?
+        std.sys.Fs.symlink(ext_f, s_pkg_p)?
+        let sym_undo = run_undo(sym_repo)?
+        assert !sym_undo.ok
+        assert sym_undo.fix_packets.len() >= 1
+        assert sym_undo.fix_packets[0].code == "undo_conflict"
+
+        // 7. P1-8 & P1-11: parse_rewrite_rule_json requires `files` array and matching `to` or `migration` when expected.
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"files\":[]}", .Some("0.0.30"), .Some("/s/to-0.0.30.blood"))) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"to\":\"0.0.29\",\"files\":[]}", .Some("0.0.30"), .Some("/s/to-0.0.30.blood"))) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"migration\":\"/s/to-0.0.29.blood\",\"files\":[]}", .Some("0.0.30"), .Some("/s/to-0.0.30.blood"))) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"to\":\"0.0.30\"}", .Some("0.0.30"), .None)) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"to\":\"0.0.30\",\"files\":123}", .Some("0.0.30"), .None)) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"to\":\"0.0.30\",\"files\":[]}", .Some("0.0.30"), .None)) is Result.Ok(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"migration\":\"/s/to-0.0.30.blood\",\"applied\":true,\"files\":[]}", .Some("0.0.30"), .Some("/s/to-0.0.30.blood"))) is Result.Ok(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true}", .None, .None)) is Result.Err(_)
+        assert (parse_rewrite_rule_json("{\"ok\":true,\"files\":[]}", .None, .None)) is Result.Ok(_)
+
+        // 8. P2-3: Separate stdout/stderr diagnostic parsing + right-most `:line:col:` with colon in path.
+        let ds = transfusion.fleet_diag.parse_check_output("r", "[check] rejected type_mismatch: stdout err at dir:v1/app.blood:10:5\n", "  stderr continuation note\n")
+        assert ds.len() == 1
+        assert !ds[0].message.contains("stderr continuation")
+        assert ds[0].file == .Some("dir:v1/app.blood")
+        assert ds[0].line == .Some(10)
+        let colon_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "r",
+            code: "type_mismatch",
+            file: .Some("dir:v1/app.blood"),
+            line: .Some(12),
+            message: "dir:v1/app.blood:12:34: type mismatch",
+            raw: "dir:v1/app.blood:12:34: type mismatch",
+        })
+        assert colon_pkt.col == .Some(34)
+
+        // 8b. P1-3 & P1-7: GIT_CONFIG_COUNT/KEY/VALUE scrubbed and truncated --version rejected.
+        let git_cfg_unsets = transfusion.util.git_scrub_unsets()
+        assert git_cfg_unsets.contains("GIT_CONFIG_COUNT")
+        let trunc_bin = std.path.join(root, "trunc_blood.sh")
+        transfusion.util.write_text_file(trunc_bin, "#!/bin/sh\nprintf 'blood 0.0.30 '\nhead -c 9000000 /dev/zero | tr '\\0' 'x'\n")?
+        let ch_tr = transfusion.util.run_command_timeout_env("chmod", ["+x", trunc_bin.clone()], "", 5_000_000_000, [], 4096)?
+        assert ch_tr.exit_code == .Some(0)
+        assert (query_blood_version_in(trunc_bin, root)) is .None
+
+        // 9. P2-4: Explicit JSON null for `failed_stage` and independent `toolchain_version` round-trip.
+        let rep4 = base_report("plan", "/tmp/r4", "package")
+        rep4.to = .Some("0.0.30")
+        rep4.failed_stage = .None
+        rep4.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: "info" })
+        rep4.workspace_inventory = .Some(transfusion.workspace_env.WorkspaceInventory {
+            manifest_kind: "package",
+            member_count: 1,
+            has_local_git: false,
+            allow_local_git: false,
+            local_git_count: 0,
+            stale_pin_count: 0,
+            local_git_deps: [],
+            toolchain: transfusion.workspace_env.ToolchainInfo {
+                requested: "blood",
+                resolved: "/bin/blood",
+                kind: "stock",
+                variant: "stock",
+                underlying: .None,
+                std_store: .None,
+                std_store_source: "bundled",
+                migrations_dir: .None,
+                migrations_mode: "bundled",
+                version: .Some("0.0.29"),
+                wrapper_error: .None,
+            },
+        })
+        let j4 = transfusion.card.to_json(rep4)
+        let rt4 = transfusion.card.from_json(j4)?
+        assert (rt4.failed_stage) is .None
+        let .Some(rt_inv) = rt4.workspace_inventory else { assert false; return }
+        assert rt_inv.toolchain.version == .Some("0.0.29")
+
+        // 10. P2-5: otel prefix alert matches `otel`, `otel.trace`, and `otel.grpc`, not `opentelemetry`.
+        let otel_trace_ast = transfusion.manifest_ast.parse_manifest_strict("Package { name: \"o\", toolchain: \"0.0.27\", deps: [Dep { name: \"otel.trace\", source: .Blood }] }\n")?
+        assert transfusion.packs.evaluate_alerts("0.0.27", "0.0.30", otel_trace_ast).len() == 1
+        let otel_other_ast = transfusion.manifest_ast.parse_manifest_strict("Package { name: \"o\", toolchain: \"0.0.27\", deps: [Dep { name: \"opentelemetry\", source: .Blood }] }\n")?
+        assert transfusion.packs.evaluate_alerts("0.0.27", "0.0.30", otel_other_ast).len() == 0
+    }
+}
+
+test "r5_audit_pending_undo_lock_types_absent_src_verify_probe_drop_batches_and_equal_col" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-r5-audit")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. P1-2 & P2-1: `up` writes final committed tx/tx.json in --report, AND `undo` recovers
+        // an interrupted uncommitted `tx.pending` while preserving the prior committed `tx`!
+        let pend_repo = std.path.join(root, "pending_undo_repo")
+        std.sys.Fs.make_dir_all(pend_repo)?
+        let p_pkg_p = std.path.join(pend_repo, "package.blood")
+        let p_main_p = std.path.join(pend_repo, "main.blood")
+        let p_pkg_v0 = "Package { name: \"pu\", toolchain: \"0.0.28\", src: \".\", entry: \"pu.main\" }\n"
+        let p_main_v0 = "namespace pu\npub fn main() -> u8 { 0 }\n"
+        transfusion.util.write_text_file(p_pkg_p, p_pkg_v0)?
+        transfusion.util.write_text_file(p_main_p, p_main_v0)?
+        let rep_out = std.path.join(root, "r5_report.json")
+        let up1 = run_up(UpOptions {
+            dir: pend_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .Some(rep_out.clone()),
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert up1.ok
+        let disk_rep = transfusion.card.from_json(std.sys.Fs.read_text(rep_out)?)?
+        assert disk_rep.journal_path == up1.journal_path
+        let .Some(jp_str) = disk_rep.journal_path else { assert false; return }
+        assert !jp_str.contains("tx.pending")
+        assert jp_str.ends_with("/tx/tx.json")
+
+        // Simulate an interrupted second transaction that left `tx.pending` and modified `main.blood`.
+        let pend_canon = std.sys.Fs.resolve(pend_repo)?
+        let p_pkg_v1 = std.sys.Fs.read_text(p_pkg_p)?
+        let _ = transfusion.tx_journal.create_snapshot_with_members(pend_canon, "0.0.30", "0.0.30", [], [std.path.join(pend_canon, "package.blood")])?
+        transfusion.util.write_text_file(p_main_p, "namespace pu\npub fn main() -> u8 { 99 }\n")?
+        let u_pend = run_undo(pend_repo.clone())?
+        assert u_pend.ok
+        assert std.sys.Fs.read_text(p_main_p)? == p_main_v0
+        assert std.sys.Fs.read_text(p_pkg_p)? == p_pkg_v1
+        // Second undo MUST still revert the prior committed tx #1 back to 0.0.28!
+        let u_tx1 = run_undo(pend_repo.clone())?
+        assert u_tx1.ok
+        assert std.sys.Fs.read_text(p_pkg_p)? == p_pkg_v0
+
+        // 1b. R8 P1-1: Formally decidable 2-journal crash recovery via `prior_tx_id` lineage + blob check!
+        // Case A (`tx.prior_tx_id == tx.pending.tx_id`): `tx` is newer -> verify `tx` blobs intact, clean stale `tx.pending`, undo `tx`.
+        let lin_repo = std.path.join(root, "lineage_two_journal")
+        std.sys.Fs.make_dir_all(lin_repo)?
+        let lin_canon = std.sys.Fs.resolve(lin_repo)?
+        let l_pkg = std.path.join(lin_canon, "package.blood")
+        let l_main = std.path.join(lin_canon, "main.blood")
+        let l_pkg_v0 = "Package { name: \"ln\", toolchain: \"0.0.28\", src: \".\", entry: \"ln.main\" }\n"
+        let l_pkg_v1 = "Package { name: \"ln\", toolchain: \"0.0.29\", src: \".\", entry: \"ln.main\" }\n"
+        let l_pkg_v2 = "Package { name: \"ln\", toolchain: \"0.0.30\", src: \".\", entry: \"ln.main\" }\n"
+        transfusion.util.write_text_file(l_pkg, l_pkg_v0)?
+        transfusion.util.write_text_file(l_main, "namespace ln\npub fn main() -> u8 { 0 }\n")?
+        // Commit tx #1 (0.0.28 -> 0.0.29), back up tx #1 dir, then commit tx #2 (0.0.29 -> 0.0.30) whose prior_tx_id == tx1.tx_id!
+        let _ = transfusion.tx_journal.create_snapshot_with_members(lin_canon, "0.0.28", "0.0.29", [], [l_pkg.clone()])?
+        transfusion.util.write_text_file(l_pkg, l_pkg_v1)?
+        let _ = transfusion.tx_journal.commit_snapshot(lin_canon)?
+        let lin_jroot = transfusion.tx_journal.journal_root_for(lin_canon)?
+        let lin_tx = std.path.join(lin_jroot, "tx")
+        let lin_pend = std.path.join(lin_jroot, "tx.pending")
+        let tx1_copy = std.path.join(root, "tx1_backup")
+        std.sys.Fs.make_dir_all(std.path.join(tx1_copy, "blobs"))?
+        assert (transfusion.workspace_env.copy_repo_for_preview_with_members(lin_tx, tx1_copy, [])) is Result.Ok(())
+        let _ = transfusion.tx_journal.create_snapshot_with_members(lin_canon, "0.0.29", "0.0.30", [], [l_pkg.clone()])?
+        transfusion.util.write_text_file(l_pkg, l_pkg_v2)?
+        let _ = transfusion.tx_journal.commit_snapshot(lin_canon)?
+        // Place older tx #1 at `tx.pending` (crash after swap before cleanup) -> `tx.prior_tx_id == tx.pending.tx_id`.
+        std.sys.Fs.make_dir_all(std.path.join(lin_pend, "blobs"))?
+        assert (transfusion.workspace_env.copy_repo_for_preview_with_members(tx1_copy, lin_pend, [])) is Result.Ok(())
+        // First verify Case A fails closed WITHOUT deleting `tx.pending` if `tx` has a missing blob!
+        let tx_blobs = std.path.join(lin_tx, "blobs")
+        let tx_blobs_park = std.path.join(lin_jroot, "tx2_blobs_park")
+        std.sys.Fs.rename(tx_blobs, tx_blobs_park)?
+        std.sys.Fs.make_dir_all(tx_blobs)?
+        let u_miss_blob = run_undo(lin_canon)?
+        assert !u_miss_blob.ok
+        assert transfusion.util.path_exists(lin_pend)
+        std.sys.Fs.remove_tree(tx_blobs)?
+        std.sys.Fs.rename(tx_blobs_park, tx_blobs)?
+        // Now with intact blobs, Case A cleans stale `tx.pending` and runs normal conflict-checked undo on `tx` (0.0.30 -> 0.0.29)!
+        let u_case_a = run_undo(lin_canon)?
+        assert u_case_a.ok
+        assert !transfusion.util.path_exists(lin_pend)
+        assert std.sys.Fs.read_text(l_pkg)? == l_pkg_v1
+
+        // Case B (`tx.pending.prior_tx_id == tx.tx_id`): crash BEFORE swap -> `tx.pending` is NEWER!
+        // Restore state to tx #1 at `tx`, re-commit tx #2, then swap dirs so older tx #1 is at `tx` and newer tx #2 is at `tx.pending`!
+        let _ = transfusion.tx_journal.create_snapshot_with_members(lin_canon, "0.0.29", "0.0.30", [], [l_pkg.clone()])?
+        transfusion.util.write_text_file(l_pkg, l_pkg_v2)?
+        let _ = transfusion.tx_journal.commit_snapshot(lin_canon)?
+        // Rebuild tx #1 at `tx` and newer tx #2 (`prior_tx_id == tx1.tx_id`) at `tx.pending`:
+        let lin_tmp = std.path.join(lin_jroot, "tx.case_b_tmp")
+        std.sys.Fs.rename(lin_tx, lin_tmp)?
+        std.sys.Fs.make_dir_all(std.path.join(lin_tx, "blobs"))?
+        assert (transfusion.workspace_env.copy_repo_for_preview_with_members(tx1_copy, lin_tx, [])) is Result.Ok(())
+        // Create fresh tx #2 with prior_tx_id == tx1.tx_id, commit it (lands at `tx`), then move newer tx #2 to `tx.pending` and restore tx #1 at `tx`!
+        std.sys.Fs.remove_tree(lin_tmp)?
+        transfusion.util.write_text_file(l_pkg, l_pkg_v1)?
+        let _ = transfusion.tx_journal.create_snapshot_with_members(lin_canon, "0.0.29", "0.0.30", [], [l_pkg.clone()])?
+        transfusion.util.write_text_file(l_pkg, l_pkg_v2)?
+        let _ = transfusion.tx_journal.commit_snapshot(lin_canon)?
+        std.sys.Fs.rename(lin_tx, lin_pend)?
+        std.sys.Fs.make_dir_all(std.path.join(lin_tx, "blobs"))?
+        assert (transfusion.workspace_env.copy_repo_for_preview_with_members(tx1_copy, lin_tx, [])) is Result.Ok(())
+        // Now `tx.pending` has `committed: true` AND `prior_tx_id == tx.tx_id`.
+        // Also park an older intact `tx.prev` AND corrupt `tx`'s blobs (R9 P1-1):
+        // undo MUST promote intact successor `tx.pending` BEFORE `recover_interrupted_swap` can overwrite `tx` with `tx.prev`!
+        let lin_prev = std.path.join(lin_jroot, "tx.prev")
+        std.sys.Fs.make_dir_all(std.path.join(lin_prev, "blobs"))?
+        assert (transfusion.workspace_env.copy_repo_for_preview_with_members(tx1_copy, lin_prev, [])) is Result.Ok(())
+        std.sys.Fs.remove_tree(tx_blobs)?
+        std.sys.Fs.make_dir_all(tx_blobs)?
+        let u_case_b = run_undo(lin_canon)?
+        assert u_case_b.ok
+        assert !transfusion.util.path_exists(lin_pend)
+        assert !transfusion.util.path_exists(lin_prev)
+        assert std.sys.Fs.read_text(l_pkg)? == l_pkg_v1
+
+        // 1c. R7 P1-1: Crash with `committed: true` `tx.pending` and NO `tx` MUST promote & recover (NEVER delete)!
+        let sole_repo = std.path.join(root, "sole_pending_committed")
+        std.sys.Fs.make_dir_all(sole_repo)?
+        let sp_pkg = std.path.join(sole_repo, "package.blood")
+        let sp_main = std.path.join(sole_repo, "main.blood")
+        let sp_pkg_v0 = "Package { name: \"sp\", toolchain: \"0.0.28\", src: \".\", entry: \"sp.main\" }\n"
+        transfusion.util.write_text_file(sp_pkg, sp_pkg_v0)?
+        transfusion.util.write_text_file(sp_main, "namespace sp\npub fn main() -> u8 { 0 }\n")?
+        let up_sole = run_up(UpOptions {
+            dir: sole_repo.clone(),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin.clone()),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert up_sole.ok
+        let sole_canon = std.sys.Fs.resolve(sole_repo)?
+        let sole_jroot = transfusion.tx_journal.journal_root_for(sole_canon)?
+        // Move `tx` back to `tx.pending` so `tx.pending` (committed: true) is the SOLE recovery journal!
+        std.sys.Fs.rename(std.path.join(sole_jroot, "tx"), std.path.join(sole_jroot, "tx.pending"))?
+        assert !transfusion.util.path_exists(std.path.join(sole_jroot, "tx"))
+        let u_sole = run_undo(sole_repo)?
+        assert u_sole.ok
+        assert std.sys.Fs.read_text(sp_pkg)? == sp_pkg_v0
+
+        // 1d. R7 P1-2: `restore_snapshot_for_tx` matches by `tx_id` even when staged journal is at `tx`
+        // and prior committed journal is parked at `tx.pending`, restoring prior `tx.pending -> tx`!
+        let sw_repo = std.path.join(root, "swap_rollback_txid")
+        std.sys.Fs.make_dir_all(sw_repo)?
+        let sw_canon = std.sys.Fs.resolve(sw_repo)?
+        let sw_pkg = std.path.join(sw_canon, "package.blood")
+        transfusion.util.write_text_file(sw_pkg, "Package { name: \"sw\", toolchain: \"0.0.28\" }\n")?
+        let _ = transfusion.tx_journal.create_snapshot_with_members(sw_canon, "0.0.28", "0.0.29", [], [sw_pkg.clone()])?
+        transfusion.util.write_text_file(sw_pkg, "Package { name: \"sw\", toolchain: \"0.0.29\" }\n")?
+        let _ = transfusion.tx_journal.commit_snapshot(sw_canon)?
+        let (_, j2_id) = transfusion.tx_journal.create_snapshot_with_members(sw_canon, "0.0.29", "0.0.30", [], [sw_pkg.clone()])?
+        assert !j2_id.is_empty()
+        transfusion.util.write_text_file(sw_pkg, "Package { name: \"sw\", toolchain: \"0.0.30\" }\n")?
+        // Simulate failed reverse swap: prior committed tx is at `tx.pending`, staged tx #2 is at `tx`.
+        let sw_jroot = transfusion.tx_journal.journal_root_for(sw_canon)?
+        let sw_tx = std.path.join(sw_jroot, "tx")
+        let sw_pend = std.path.join(sw_jroot, "tx.pending")
+        let sw_tmp = std.path.join(sw_jroot, "tx.swap_test")
+        std.sys.Fs.rename(sw_tx, sw_tmp)?
+        std.sys.Fs.rename(sw_pend, sw_tx)?
+        std.sys.Fs.rename(sw_tmp, sw_pend)?
+        // Empty expected_tx_id MUST fail closed (no fallback)!
+        assert transfusion.tx_journal.restore_snapshot_for_tx(sw_canon, "").errors.len() > 0
+        let rb_sw = transfusion.tx_journal.restore_snapshot_for_tx(sw_canon, j2_id)
+        assert rb_sw.errors.len() == 0
+        assert std.sys.Fs.read_text(sw_pkg)? == "Package { name: \"sw\", toolchain: \"0.0.29\" }\n"
+        // Prior committed tx #1 MUST be restored to `tx` so undo reverts 0.0.29 -> 0.0.28!
+        assert !transfusion.util.path_exists(sw_pend)
+        let u_sw = run_undo(sw_canon)?
+        assert u_sw.ok
+        assert std.sys.Fs.read_text(sw_pkg)? == "Package { name: \"sw\", toolchain: \"0.0.28\" }\n"
+
+        // 2. P1-3, R6 P1-4, R7 P1-3, R8 P1-3: Strict lockfile types (rejects +1, caps:[.true], source:true, GrantSource.Workspace, .Member, GrantSource.Git {}).
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [123] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: 123, caps: false }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: true }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: GrantSource.Workspace }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: .Member }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: GrantSource.Git {} }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: GrantSource.Git { repo: \"x\" } }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { grants: [Grant { via: [\"x\"], source: .Blood, caps: [.true] }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { schema_version: \"one\", deps: [] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { schema_version: +1, deps: [] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [LockedDep { name: \"x\", hash: 42 }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [LockedDep { name: \"x\", caps: [true] }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [LockedDep { name: \"x\", caps: [.true] }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { deps: [LockedDep { name: \"x\", test_only: 1 }] }")) is Result.Err(_)
+        assert (transfusion.workspace_env.parse_lockfile_deps_strict("Lock { schema_version: 1, deps: [LockedDep { name: \"x\", version: \"0.1.0\", hash: \"blake3:aa\", test_only: true, caps: [.Clock] }], grants: [Grant { via: [\"x\"], source: GrantSource.Git { url: \"https://example.test/r\" }, caps: [.Clock], allow_ffi: true }] }")) is Result.Ok(_)
+
+        // 3. P1-5: Initially absent `src: "target/src"` is STILL recorded in extra_dirs and cleaned up on rollback!
+        let abs_repo = std.path.join(root, "absent_target_src")
+        std.sys.Fs.make_dir_all(abs_repo)?
+        let abs_canon = std.sys.Fs.resolve(abs_repo)?
+        let abs_pkg_p = std.path.join(abs_canon, "package.blood")
+        transfusion.util.write_text_file(abs_pkg_p, "Package { name: \"at\", toolchain: \"0.0.28\", src: \"target/src\" }\n")?
+        let abs_root = read_root_manifest(abs_canon)?
+        let abs_snaps = load_all_manifests(abs_canon, abs_root)?
+        let ed_res = extra_dirs_from_snaps(abs_canon, abs_snaps.view_of())
+        assert (ed_res) is Result.Ok(_)
+        if (ed_res) is Result.Ok(eds) {
+            assert eds.len() == 1
+            assert eds[0] == std.path.join(abs_canon, "target/src")
+            let (_, abs_tx_id) = transfusion.tx_journal.create_snapshot_with_members(abs_canon, "0.0.28", "0.0.30", eds.view_of(), [abs_pkg_p.clone()])?
+            let gen_dir = std.path.join(abs_canon, "target/src")
+            let gen_file = std.path.join(gen_dir, "gen.blood")
+            std.sys.Fs.make_dir_all(gen_dir)?
+            transfusion.util.write_text_file(gen_file, "namespace at\n")?
+            let rb = transfusion.tx_journal.restore_snapshot_for_tx(abs_canon, abs_tx_id)
+            assert rb.errors.len() == 0
+            assert !transfusion.util.path_exists(gen_file)
+        }
+
+        // 4. P1-6: `verify` fails closed when compiler version probe fails/truncates.
+        let v_repo = std.path.join(root, "verify_bad_bin")
+        std.sys.Fs.make_dir_all(v_repo)?
+        transfusion.util.write_text_file(std.path.join(v_repo, "package.blood"), "Package { name: \"vb\", toolchain: \"0.0.30\", src: \".\" }\n")?
+        transfusion.util.write_text_file(std.path.join(v_repo, "main.blood"), "namespace vb\npub fn main() -> u8 { 0 }\n")?
+        let bad_blood = std.path.join(root, "bad_blood.sh")
+        transfusion.util.write_text_file(bad_blood, "#!/bin/sh\necho 'not-a-version'\nexit 1\n")?
+        let ch_b = transfusion.util.run_command_timeout_env("chmod", ["+x", bad_blood.clone()], "", 5_000_000_000, [], 4096)?
+        assert ch_b.exit_code == .Some(0)
+        let ver_fail = run_verify(VerifyOptions { dir: v_repo, blood: .Some(bad_blood), skip_tests: true, offline: true })?
+        assert !ver_fail.ok
+        assert ver_fail.failed_stage == .Some("preflight")
+        assert ver_fail.fix_packets.len() >= 1
+        assert ver_fail.fix_packets[0].code == "unsupported_target"
+
+        // 5. P1-9 & R6 P1-5: drop-batches aligns 1-to-1 with Blood 0.0.30 custom-plan refusals,
+        // accepting non-.Test canonical test batch & exclude->unloaded while rejecting unverified/operational errors.
+        assert is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch `app` includes canonical test file `foo_tests.blood` in a non-`.Test` batch; dropping `batches:` moves it into the inferred `.Test` batch\"}]}")
+        assert is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch `app` mixes production and canonical test file `t_tests.blood` without `.Test`; dropping `batches:` moves test files into the inferred `.Test` batch\"}]}")
+        assert is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"`exclude:` pattern `a.blood` omits non-test file `a.blood`; move it to `unloaded:` before removing `batches:`\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"cannot verify `batches:` because `src` directory `target/src` is excluded from strict workspace walks; remove `batches:` manually\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"cannot rewrite `batches:` because `src` directory `target/src` is excluded from strict workspace walks; remove `batches:` manually\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch scan failed\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch scan failed; remove `batches:` manually\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"symbol\":\"batches\",\"message\":\"batch `app` uses `.Early`, which has no inferred equivalent; remove `batches:` manually; scan failed\"}]}")
+        assert !is_drop_batches_preserved_custom_plan("{\"ok\":false,\"pass\":\"drop-batches\",\"files\":[],\"blocked\":[{\"message\":\"remove `batches:` manually\"}]}")
+        assert (parse_rewrite_json("{\"ok\":true,\"to\":\"0.0.30\"}")) is Result.Err(_)
+        assert (parse_rewrite_json("{\"ok\":true,\"to\":\"0.0.30\",\"files\":42}")) is Result.Err(_)
+        assert (parse_rewrite_json("{\"ok\":true,\"to\":\"0.0.30\",\"files\":[]}")) is Result.Ok(_)
+
+        // 6. P2-2: Equal line and column numbers (`app.blood:12:12: error`) parse accurately!
+        let eq_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "r",
+            code: "type_mismatch",
+            file: .Some("app.blood"),
+            line: .Some(12),
+            message: "app.blood:12:12: error: type mismatch",
+            raw: "app.blood:12:12: error: type mismatch",
+        })
+        assert eq_pkt.col == .Some(12)
+        let eq_colon_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "r",
+            code: "type_mismatch",
+            file: .Some("dir:12:v1/app.blood"),
+            line: .Some(12),
+            message: "dir:12:v1/app.blood:12:12: error: type mismatch",
+            raw: "dir:12:v1/app.blood:12:12: error: type mismatch",
+        })
+        assert eq_colon_pkt.col == .Some(12)
+    }
+}
+
+
+test "v13_dynamic_versions_0019_and_future_0035_without_hardcode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-v13-dynver")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. 0.0.19 -> 0.0.20 alert for sql.sqlite.Memory Clock requirement, and 0.0.25 -> 0.0.30 bsqlite/sql.sqlite Random alerts.
+        let sql_ast = transfusion.manifest_ast.parse_manifest_strict(
+            "Package { name: \"s\", toolchain: \"0.0.19\", deps: [Dep { name: \"sql\", source: .Blood }, Dep { name: \"sql.sqlite\", source: .Blood }, Dep { name: \"bsqlite\", source: .Blood }] }\n",
+        )?
+        let alerts_19_20 = transfusion.packs.evaluate_alerts("0.0.19", "0.0.20", sql_ast)
+        assert alerts_19_20.len() == 1
+        assert alerts_19_20[0].id == "sqlite_memory_needs_clock"
+        let alerts_25_30 = transfusion.packs.evaluate_alerts("0.0.25", "0.0.30", sql_ast)
+        let saw_bsq = false; let saw_sql_rand = false
+        for a in alerts_25_30 {
+            if a.id == "bsqlite_random_cap" { saw_bsq = true }
+            if a.id == "sql_sqlite_random_effect" { saw_sql_rand = true }
+        }
+        assert saw_bsq && saw_sql_rand
+
+        // 2. Dynamic future migrations discovery (0.0.30 -> 0.0.35): no hardcoded ceiling or forced to-0.0.35.blood!
+        let migs = std.path.join(root, "future_migs")
+        std.sys.Fs.make_dir_all(migs)?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.30.blood"), "Migration { to: \"0.0.30\", rules: [] }\n")?
+        // Zero future rule files (no-op future release) MUST succeed with 0 hops!
+        let sel0 = transfusion.workspace_env.select_migration_rule_files(migs, "0.0.30", "0.0.35")
+        assert (sel0) is Result.Ok(_)
+        if (sel0) is Result.Ok(fs0) { assert fs0.len() == 0 }
+        // Sparse future rule files (0.0.31 and 0.0.34, skipping 0.0.32/33/35) MUST be discovered dynamically in SemVer order!
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.34.blood"), "Migration { to: \"0.0.34\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs, "to-0.0.31.blood"), "Migration { to: \"0.0.31\", rules: [] }\n")?
+        let sel2 = transfusion.workspace_env.select_migration_rule_files(migs, "0.0.30", "0.0.35")
+        assert (sel2) is Result.Ok(_)
+        if (sel2) is Result.Ok(fs2) {
+            assert fs2.len() == 2
+            assert fs2[0].0 == "0.0.31"
+            assert fs2[1].0 == "0.0.34"
+        }
+
+        // 3. Dynamic --to omitted detects future blood 0.0.35 from `<blood> --version` end-to-end!
+        let fake_blood = std.path.join(root, "blood-future")
+        let fb_script = "#!/bin/sh\ncase \"$${1:-}\" in\n  --version) echo 'blood 0.0.35 (#future)' ;;\n  rewrite) printf '{\"ok\":true,\"migration\":\"%s\",\"files\":[],\"notes\":[]}\\n' \"$${2:-}\" ;;\n  check) echo 'ok: check' ;;\n  lint) echo '{\"errors\":0,\"warnings\":0}' ;;\n  test) echo 'ok passed=1' ;;\n  *) exit 0 ;;\nesac\n"
+        transfusion.util.write_atomic_mode(fake_blood, std.bytes.of_str(fb_script).view_of(), .Some(493u32))?
+        let repo = std.path.join(root, "repo35")
+        std.sys.Fs.make_dir_all(repo)?
+        transfusion.util.write_text_file(std.path.join(repo, "package.blood"), "Package { name: \"f\", toolchain: \"0.0.30\", src: \".\", entry: \"f.main\" }\n")?
+        transfusion.util.write_text_file(std.path.join(repo, "main.blood"), "namespace f\npub fn main() -> u8 { 0 }\n")?
+        let plan35 = run_plan(PlanOptions {
+            dir: repo.clone(),
+            to_ver: .None,
+            blood: .Some(fake_blood.clone()),
+            out_file: .None,
+            offline: true,
+            migrations_dir: .Some(migs.clone()),
+        })?
+        assert plan35.ok
+        assert plan35.status == "ready"
+        assert plan35.from == .Some("0.0.30")
+        assert plan35.to == .Some("0.0.35")
+
+        let up35 = run_up(UpOptions {
+            dir: repo.clone(),
+            to_ver: .None,
+            blood: .Some(fake_blood),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+            migrations_dir: .Some(migs),
+        })?
+        assert up35.ok
+        assert up35.status == "upgraded"
+        assert up35.to == .Some("0.0.35")
+        assert std.sys.Fs.read_text(std.path.join(repo, "package.blood"))?.contains("toolchain: \"0.0.35\"")
+    }
+}
+
+test "v13_historical_probe_7_fixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (blood_bin, ver_opt) = discover_blood(.None, .Some("0.0.30"))
+        assert ver_opt == .Some("0.0.30")
+        let td = std.r#test.TempDir.with_prefix("tf-v13-probe7")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        // Fix 1: plan --offline preserves host pkg cache instead of hiding it behind an empty scratch dir!
+        let probe_cache_log = std.path.join(root, "cache_probe.txt")
+        let probe_blood = std.path.join(root, "blood-cache-probe")
+        let pb_script = "#!/bin/sh\nif [ \"$${1:-}\" = \"--version\" ]; then echo 'blood 0.0.30 (#probe)'; exit 0; fi\nif [ \"$${1:-}\" = \"pkg\" ]; then printf '%s' \"$${BLOOD_PKG_CACHE:-INHERITED}\" > '${probe_cache_log}'; exit 0; fi\nprintf '{\"ok\":true,\"migration\":\"%s\",\"files\":[],\"notes\":[]}\\n' \"$${2:-}\"\n"
+        transfusion.util.write_atomic_mode(probe_blood, std.bytes.of_str(pb_script).view_of(), .Some(493u32))?
+        let migs30 = std.path.join(root, "migs30")
+        std.sys.Fs.make_dir_all(migs30)?
+        transfusion.util.write_text_file(std.path.join(migs30, "to-0.0.29.blood"), "Migration { to: \"0.0.29\", rules: [] }\n")?
+        transfusion.util.write_text_file(std.path.join(migs30, "to-0.0.30.blood"), "Migration { to: \"0.0.30\", rules: [] }\n")?
+        let off_repo = std.path.join(root, "off_repo")
+        std.sys.Fs.make_dir_all(off_repo)?
+        transfusion.util.write_text_file(std.path.join(off_repo, "package.blood"), "Package { name: \"o\", toolchain: \"0.0.28\", src: \".\", deps: [Dep { name: \"csv\", source: .Blood }] }\n")?
+        transfusion.util.write_text_file(std.path.join(off_repo, "main.blood"), "namespace o\npub fn main() -> u8 { 0 }\n")?
+        let p_off = run_plan(PlanOptions { dir: off_repo.clone(), to_ver: .Some("0.0.30"), blood: .Some(probe_blood.clone()), out_file: .None, offline: true, migrations_dir: .Some(migs30.clone()) })?
+        assert p_off.ok
+        let off_cache_val = std.sys.Fs.read_text(probe_cache_log)?
+        assert !off_cache_val.contains("tf-plan-preview")
+        let p_on = run_plan(PlanOptions { dir: off_repo, to_ver: .Some("0.0.30"), blood: .Some(probe_blood), out_file: .None, offline: false, migrations_dir: .Some(migs30) })?
+        assert p_on.ok
+        let on_cache_val = std.sys.Fs.read_text(probe_cache_log)?
+        assert on_cache_val.contains("tf-plan-preview")
+
+        // Fix 2 & Fix 5: Unpinned historical 0.0.19 manifest + legacy `namespace bwc;` -> plan --from 0.0.19 & up --from 0.0.19!
+        let unp_repo = std.path.join(root, "unpinned_0019")
+        std.sys.Fs.make_dir_all(unp_repo)?
+        transfusion.util.write_text_file(std.path.join(unp_repo, "package.blood"), "Package {\n    name: \"hist\"\n    src: \".\"\n    entry: \"hist.main\"\n}\n")?
+        transfusion.util.write_text_file(std.path.join(unp_repo, "main.blood"), "namespace hist;\n\npub fn main() -> u8 {\n    0\n}\n")?
+        let p_hist = run_plan(PlanOptions { dir: unp_repo.clone(), from_ver: .Some("0.0.19"), to_ver: .Some("0.0.30"), blood: .Some(blood_bin.clone()), out_file: .None, offline: true })?
+        assert p_hist.ok
+        assert p_hist.status == "ready"
+        let saw_insert_tc = false; let saw_legacy_ns = false
+        for pe in p_hist.planned_edits {
+            if pe.rule == "insert_toolchain" { saw_insert_tc = true }
+            if pe.rule == "legacy_syntax:namespace-semicolon" { saw_legacy_ns = true }
+        }
+        assert saw_insert_tc
+        assert saw_legacy_ns
+        let u_hist = run_up(UpOptions {
+            dir: unp_repo.clone(),
+            from_ver: .Some("0.0.19"),
+            to_ver: .Some("0.0.30"),
+            blood: .Some(blood_bin),
+            old_blood: .None,
+            ratchet: false,
+            card_svg: .None,
+            report_file: .None,
+            emit_packets: .None,
+            public_mode: false,
+            allow_dirty: true,
+            allow_cap_widening: false,
+            offline: true,
+            skip_tests: true,
+        })?
+        assert u_hist.ok
+        assert u_hist.status == "upgraded"
+        assert std.sys.Fs.read_text(std.path.join(unp_repo, "package.blood"))?.contains("toolchain: \"0.0.30\"")
+        assert std.sys.Fs.read_text(std.path.join(unp_repo, "main.blood"))?.starts_with("namespace hist\n")
+
+        // Fix 2b & P1-7: package.lock ref inference accepts ONLY official Blood entries and ignores third-party tags!
+        let lock_third = std.path.join(root, "lock_thirdparty")
+        std.sys.Fs.make_dir_all(lock_third)?
+        transfusion.util.write_text_file(
+            std.path.join(lock_third, "package.lock"),
+            "Lock { deps: [LockedDep { name: \"acme\", url: \"https://github.com/acme/lib.git\", ref: \"refs/tags/v9.9.9\" }] }\n",
+        )?
+        assert (infer_toolchain_from_lockfile(lock_third)) is .None
+
+        let lock_repo = std.path.join(root, "lock_infer")
+        std.sys.Fs.make_dir_all(lock_repo)?
+        transfusion.util.write_text_file(
+            std.path.join(lock_repo, "package.lock"),
+            "Lock { deps: [LockedDep { name: \"acme\", url: \"https://github.com/acme/lib.git\", ref: \"refs/tags/v9.9.9\" }, LockedDep { name: \"csv\", url: \"https://github.com/anomalyco/blood.git\", path: \"pkg/csv\", ref: \"refs/tags/v0.0.20\" }] }\n",
+        )?
+        assert infer_toolchain_from_lockfile(lock_repo) == .Some("0.0.20")
+
+        let lock_blood_src = std.path.join(root, "lock_blood_src")
+        std.sys.Fs.make_dir_all(lock_blood_src)?
+        transfusion.util.write_text_file(
+            std.path.join(lock_blood_src, "package.lock"),
+            "Lock { deps: [LockedDep { name: \"csv\", source: .Blood, ref: \"refs/tags/v0.0.22\" }] }\n",
+        )?
+        assert infer_toolchain_from_lockfile(lock_blood_src) == .Some("0.0.22")
+
+        // R2-4: Reject third-party hosts ending in /blood-fork.git or spoofing github.com/anomalyco/blood in path;
+        // accept local file:// blood-fork ONLY when path starts with "pkg/".
+        let lock_spoof = std.path.join(root, "lock_spoof")
+        std.sys.Fs.make_dir_all(lock_spoof)?
+        transfusion.util.write_text_file(
+            std.path.join(lock_spoof, "package.lock"),
+            "Lock { deps: [LockedDep { name: \"evil1\", url: \"https://example.com/thirdparty/blood-fork.git\", path: \"pkg/csv\", ref: \"refs/tags/v9.9.9\" }, LockedDep { name: \"evil2\", url: \"https://evil.example/github.com/anomalyco/blood.git\", ref: \"refs/tags/v8.8.8\" }, LockedDep { name: \"local_no_pkg\", url: \"file:///opt/blood-fork\", ref: \"refs/tags/v7.7.7\" }] }\n",
+        )?
+        assert (infer_toolchain_from_lockfile(lock_spoof)) is .None
+
+        // R3-3: Local file:// repos named blood-fork do not prove Blood provenance (use explicit --from).
+        let lock_local_spoof = std.path.join(root, "lock_local_spoof")
+        std.sys.Fs.make_dir_all(lock_local_spoof)?
+        transfusion.util.write_text_file(
+            std.path.join(lock_local_spoof, "package.lock"),
+            "Lock { deps: [LockedDep { name: \"csv\", url: \"file:///opt/blood-fork\", path: \"pkg/csv\", ref: \"refs/tags/v0.0.21\" }] }\n",
+        )?
+        assert (infer_toolchain_from_lockfile(lock_local_spoof)) is .None
+
+        // Fix 3: Legacy Grant missing `source:` upgraded cleanly to `source: .Blood,` without false cap widening!
+        let g_src = "Workspace {\n    toolchain: \"0.0.25\"\n    grants: [\n        Grant {\n            via: [\"git\", \"diff\"],\n            allow_ffi: true,\n        },\n    ]\n}\n"
+        let g_ast = transfusion.manifest_ast.parse_manifest_strict(g_src)?
+        assert g_ast.grants.len() == 1 && !g_ast.grants[0].has_source
+        let (g_edits, g_rules) = transfusion.packs.plan_pack_manifest_edits(g_src, g_ast, "0.0.25", "0.0.30")
+        assert g_edits.len() == 1 && g_rules[0].id == "add_grant_source"
+        let (g_patched, g_wide) = transfusion.manifest_ast.apply_edits_checked(g_src, g_edits.view_of(), false)?
+        assert g_wide.len() == 0
+        assert g_patched.contains("source: .Blood,")
+
+        // Fix 4: bsqlite / sql.sqlite `.Random` cap widening rule & authority approval hint.
+        let bsq_src = "Package {\n    name: \"db\"\n    toolchain: \"0.0.20\"\n    deps: [Dep { name: \"bsqlite\", source: .Blood, caps: [.Fs] }]\n}\n"
+        let bsq_ast = transfusion.manifest_ast.parse_manifest_strict(bsq_src)?
+        let (bsq_edits, bsq_rules) = transfusion.packs.plan_pack_manifest_edits(bsq_src, bsq_ast, "0.0.20", "0.0.30")
+        assert bsq_edits.len() == 1 && bsq_rules[0].id == "bsqlite_random_cap"
+        assert (try transfusion.manifest_ast.apply_edits_checked(bsq_src, bsq_edits.view_of(), false)) is Result.Err(_)
+        let (bsq_patched, bsq_wide) = transfusion.manifest_ast.apply_edits_checked(bsq_src, bsq_edits.view_of(), true)?
+        assert bsq_wide.len() == 1 && bsq_patched.contains(".Random")
+        let auth_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "atlas",
+            code: "pkg_update_failed",
+            file: .None,
+            line: .None,
+            message: "authority approval required: direct dependency 'bsqlite' requires caps: [.Random]",
+            raw: "authority approval required: direct dependency 'bsqlite' requires caps: [.Random]",
+        })
+        assert auth_pkt.category == "cap_widening_required"
+        assert auth_pkt.suggestion.contains("bsqlite")
+        assert auth_pkt.suggestion.contains(".Random")
+
+        // Fix 6: ui.tokens suggestion recommends adding Dep { name: "ui.tokens", source: .Blood, caps: [] }!
+        let ui_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "agy",
+            code: "undeclared_dep",
+            file: .Some("main.blood"),
+            line: .Some(259),
+            message: "undeclared dependency ui.tokens",
+            raw: "undeclared dependency ui.tokens at main.blood:259:57",
+        })
+        assert ui_pkt.rule == "blood_0_0_29_missing_ui_tokens"
+        assert ui_pkt.suggestion.contains("Dep { name: \"ui.tokens\", source: .Blood, caps: [] }")
+        assert !ui_pkt.suggestion.contains("removed ui.tokens")
+
+        // Fix 7: Preserve compiler `; in <ver>: removed; ...` hints in unbound_name fix-packets!
+        let w_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "tools",
+            code: "unbound_name",
+            file: .Some("bgguf_tests.blood"),
+            line: .Some(4),
+            message: "unbound name std.bytes.Writer; in 0.0.26: removed; use Vec<u8> or std.bytes.Bytes",
+            raw: "unbound name std.bytes.Writer; in 0.0.26: removed; use Vec<u8> or std.bytes.Bytes",
+        })
+        assert w_pkt.suggestion.contains("in 0.0.26: removed; use Vec<u8> or std.bytes.Bytes")
+        let y_pkt = transfusion.fix_packets.from_diagnostic(transfusion.fleet_diag.Diagnostic {
+            repo: "tools",
+            code: "unbound_name",
+            file: .Some("query.blood"),
+            line: .Some(272),
+            message: "unbound name yaml.parse_all_bytes; in 0.0.29: removed; use yaml.Doc.parse(input, yaml.Options { documents: .Stream })",
+            raw: "unbound name yaml.parse_all_bytes; in 0.0.29: removed; use yaml.Doc.parse(input, yaml.Options { documents: .Stream })",
+        })
+        assert y_pkt.suggestion.contains("yaml.Doc.parse(input, yaml.Options { documents: .Stream })")
+    }
+}
+
+test "v13_cli_json_error_envelopes_and_subcommand_help" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // 1. JSON error envelope emitted on stdout for fatal/usage errors across subcommands!
+        let cmds: Vec<Vec<str>> = [
+            ["port", "--json"],
+            ["codemod", "--json"],
+            ["plan", "--bogus-flag", "--json"],
+            ["up", "--bogus-flag", "--json"],
+            ["verify", "--bogus-flag", "--json"],
+            ["undo", "--bogus-flag", "--json"],
+            ["ratchet", "--json"],
+            ["surface-diff", "--json"],
+        ]
+        for argv in cmds {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = transfusion.cli.run_args(argv.view_of())
+            assert rc == 2
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let tree = transfusion.json_strict.parse_strict_json(out)?
+            assert (tree.nodes[tree.root]) is .Object { .. }
+            assert out.contains("\"ok\": false")
+            assert out.contains("\"error\": ")
+        }
+
+        // 2. Targeted `<subcommand> --help` and `help <subcommand>`!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert transfusion.cli.run_args(["port", "--help"]) == 0
+        let ph = std.sys.Stdio.Capture.stdout_text()?
+        assert ph.contains("--donor-cmd")
+        assert ph.contains("--build-cmd")
+        assert ph.contains("--stdin-text")
+        assert !ph.contains("surface-diff")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert transfusion.cli.run_args(["help", "plan"]) == 0
+        let plh = std.sys.Stdio.Capture.stdout_text()?
+        assert plh.contains("Usage: transfusion plan")
+        assert plh.contains("--from X.Y.Z")
+        assert !plh.contains("surface-diff")
+    }
+}

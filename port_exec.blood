@@ -1,0 +1,877 @@
+namespace transfusion.port_exec
+
+pub const MAX_WALK_DEPTH: u64 = 16
+pub const MAX_VISITED_ENTRIES: u64 = 2_048
+pub const MAX_PERSIST_BIN_BYTES: u64 = 67_108_864
+const READ_CHUNK_BYTES: u64 = 16_384
+const POLL_SLICE_NS: u64 = 20_000_000
+const POST_EXIT_DRAIN_NS: u64 = 500_000_000
+
+/// Raw byte-preserving subprocess result (never applies lossy UTF-8 replacement).
+pub struct RunRawOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub duration_us: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// Checks whether `s` contains an embedded NUL byte (`0x00`).
+pub fn has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// Compares two byte slices for exact equality.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Strictly decodes UTF-8 bytes without lossy replacement.
+pub fn strict_utf8_bytes(data: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    try { .Some(std.bytes.Bytes.into_str(move b)?) } catch { Malformed { .. } => .None }
+}
+
+/// Returns a bounded lossy UTF-8 text preview strictly for diagnostics/prompts.
+pub fn lossy_preview(data: [u8], max_bytes: u64) -> str {
+    let lim = if data.len() < max_bytes { data.len() } else { max_bytes }
+    let b = std.bytes.Bytes.with_capacity(lim)
+    b.push_bytes(data[0..lim])
+    let s = std.bytes.Bytes.into_str_lossy(move b)
+    if data.len() > lim { "${s}\n... (truncated at ${lim} of ${data.len()} bytes)" } else { s }
+}
+
+/// Splits a command string into argv tokens with POSIX-like single/double quote and backslash handling.
+/// Rejects empty commands, unclosed quotes, trailing escapes, and embedded NUL bytes.
+pub fn split_command_argv(cmd: str) -> Vec<str> fails { transfusion.util.MsgError } {
+    if has_nul_byte(cmd) {
+        fail transfusion.util.MsgError { msg: "command contains embedded NUL byte" }
+    }
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    let n = cmd.len()
+    while i < n {
+        let b = cmd.byte(i)
+        if in_single {
+            if b == 39u8 {
+                in_single = false
+            } else {
+                cur.push_byte(b)
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == 34u8 {
+                in_double = false
+                i += 1
+                continue
+            }
+            if b == 92u8 {
+                if i + 1 >= n {
+                    fail transfusion.util.MsgError { msg: "unterminated backslash escape in command" }
+                }
+                let nb = cmd.byte(i + 1)
+                if nb == 34u8 || nb == 92u8 || nb == 36u8 || nb == 96u8 {
+                    cur.push_byte(nb)
+                } else {
+                    cur.push_byte(92u8)
+                    cur.push_byte(nb)
+                }
+                i += 2
+                continue
+            }
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if has_tok {
+                let s = try { std.bytes.Bytes.to_str(cur)? } catch { Malformed { .. } => fail transfusion.util.MsgError { msg: "invalid UTF-8 in command token" } }
+                out.push(s)
+                cur.clear()
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == 92u8 {
+            if i + 1 >= n {
+                fail transfusion.util.MsgError { msg: "unterminated backslash escape in command" }
+            }
+            cur.push_byte(cmd.byte(i + 1))
+            has_tok = true
+            i += 2
+            continue
+        }
+        cur.push_byte(b)
+        has_tok = true
+        i += 1
+    }
+    if in_single || in_double {
+        fail transfusion.util.MsgError { msg: "unterminated quote in command string" }
+    }
+    if has_tok {
+        let s = try { std.bytes.Bytes.to_str(cur)? } catch { Malformed { .. } => fail transfusion.util.MsgError { msg: "invalid UTF-8 in command token" } }
+        out.push(s)
+    }
+    if out.len() == 0 {
+        fail transfusion.util.MsgError { msg: "command string must not be empty" }
+    }
+    out
+}
+
+priv fn is_dangerous_env_key(key: str) -> bool {
+    let low = std.text.ascii_lower_str(key)
+    let pfx: [str] = [
+        "perl", "ruby", "gem_", "bundle_", "bundler_", "lua", "php", "node_", "bun_", "dotnet_", "python",
+        "java_", "jdk_", "jvm_", "rust", "cargo_", "go", "zig_", "r_libs", "r_profile", "r_environ",
+        "ld_", "dyld_", "bash_", "zsh_", "ksh_", "git_", "ssh_", "openssl_", "ssl_", "gconv_", "xdg_",
+    ]
+    for p in pfx { if low.starts_with(p) { return true } }
+    match low {
+        "path" | "home" | "tmpdir" | "env" | "ifs" | "cdpath" | "shinit" | "zdotdir" | "fpath" => true
+        "prompt_command" | "globignore" | "shellopts" | "ps4" | "classpath" | "_java_options" => true
+        "hostaliases" | "localdomain" | "res_options" | "pythonpath" => true
+        _ => false
+    }
+}
+
+/// Validates a single `"KEY=VALUE"` environment variable entry, rejecting dangerous runtime/loader keys.
+pub fn validate_env_entry(entry: str) -> (str, str) fails { transfusion.util.MsgError } {
+    if has_nul_byte(entry) { fail transfusion.util.MsgError { msg: "env entry contains NUL byte" } }
+    let .Some(eq) = transfusion.util.find_opt(entry, "=") else {
+        fail transfusion.util.MsgError { msg: "env entry '${entry}' must use KEY=VALUE format" }
+    }
+    if eq == 0 { fail transfusion.util.MsgError { msg: "env entry '${entry}' has empty variable name" } }
+    let kv: view str = entry[0..eq]
+    let k = kv.to_owned()
+    for i in 0u64..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || (i > 0 && b >= 48u8 && b <= 57u8)
+        if !ok { fail transfusion.util.MsgError { msg: "invalid env variable name '${k}'" } }
+    }
+    if is_dangerous_env_key(k) { fail transfusion.util.MsgError { msg: "forbidden runtime/loader env variable '${k}'" } }
+    let vv: view str = entry[eq + 1..entry.len()]
+    (k, vv.to_owned())
+}
+
+/// Merges validated `"KEY=VALUE"` overrides on top of a base environment list without duplicates.
+pub fn merge_envp(base: [str], extras: [str]) -> Vec<str> fails { transfusion.util.MsgError } {
+    if extras.len() == 0 { return base.to_vec() }
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    for entry in base {
+        if (transfusion.util.find_opt(entry, "=")) is .Some(eq) {
+            let kv: view str = entry[0..eq]
+            keys.push(kv.to_owned())
+            vals.push(entry.clone())
+        }
+    }
+    for ex in extras {
+        let (k, _) = validate_env_entry(ex)?
+        let replaced = for idx in 0u64..keys.len() {
+            if keys[idx] == k { vals[idx] = ex.clone(); break true }
+        } else { false }
+        if !replaced { keys.push(k); vals.push(ex.clone()) }
+    }
+    vals
+}
+
+/// Minimal clean environment for donor executable runs (no caller secrets).
+pub fn build_minimal_envp(scratch_dir: str) -> Vec<str> {
+    ["PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C", "LANG=C", "TMPDIR=${scratch_dir}"]
+}
+
+/// Allowlisted toolchain environment for donor compiler invocations.
+pub fn build_toolchain_envp(scratch_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let keep: Vec<str> = [
+        "PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE",
+        "CARGO_HOME", "RUSTUP_HOME", "BUN_INSTALL", "CC", "CXX",
+        "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
+        "PKG_CONFIG_PATH", "XDG_CACHE_HOME", "ZIG_GLOBAL_CACHE_DIR",
+        "JAVA_HOME", "DOTNET_ROOT", "VIRTUAL_ENV", "PYTHONPATH",
+        "NODE_PATH", "GEM_HOME", "LUA_PATH", "PERL5LIB",
+    ]
+    let out: Vec<str> = ["LC_ALL=C", "TMPDIR=${scratch_dir}"]
+    for k in keep {
+        if (std.sys.Env.var(k)) is .Some(v) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+priv fn exit_to_code(ex: std.sys.Exit) -> Option<i32> {
+    match ex {
+        .Code { code } => .Some(code.to_i32())
+        .Signal { number: _ } => .None
+        .Unknown => .None
+    }
+}
+
+priv fn append_bounded(mut dest: std.bytes.Bytes, chunk: [u8], limit: u64, mut truncated: bool) {
+    if chunk.len() == 0 { return }
+    if dest.len() >= limit { truncated = true; return }
+    let avail = limit - dest.len()
+    if chunk.len() <= avail {
+        dest.push_bytes(chunk)
+    } else {
+        dest.push_bytes(chunk[0..avail])
+        truncated = true
+    }
+}
+
+priv fn drain_raw_after_exit(
+    mut child: std.sys.IoChild,
+    mut out_buf: std.bytes.Bytes,
+    mut err_buf: std.bytes.Bytes,
+    mut chunk: std.bytes.Bytes,
+    capture_limit: u64,
+    max_drain_ns: u64,
+    mut out_eof: bool,
+    mut err_eof: bool,
+    mut out_trunc: bool,
+    mut err_trunc: bool,
+) needs { std.sys.Clock } {
+    let drain_start = std.sys.Clock.now()
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= drain_start { now - drain_start } else { 0 }
+        if elapsed >= max_drain_ns {
+            if !out_eof { out_trunc = true }
+            if !err_eof { err_trunc = true }
+            break
+        }
+        let rem = max_drain_ns - elapsed
+        let slice = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+        let out_prog = false
+        if !out_eof {
+            chunk.clear()
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, if err_eof { slice } else { 0 })
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 { out_eof = true } else { append_bounded(mut out_buf, chunk.view_of(), capture_limit, mut out_trunc); out_prog = true }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut | .WouldBlock => {}
+                        _ => { out_trunc = true; out_eof = true }
+                    }
+                }
+            }
+        }
+        if !err_eof {
+            chunk.clear()
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, if out_prog { 0 } else { slice })
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 { err_eof = true } else { append_bounded(mut err_buf, chunk.view_of(), capture_limit, mut err_trunc) }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut | .WouldBlock => {}
+                        _ => { err_trunc = true; err_eof = true }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs a subprocess with explicit `envp`, `own_group: true`, raw byte capture, and non-blocking `stdin` piping.
+/// Interleaves non-blocking `write_some` with `read_stdout_within` and `read_stderr_within` so large stdin/stdout/stderr never deadlock.
+pub fn run_command_raw_env_stdin(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    envp: [str],
+    capture_limit: u64,
+    stdin_bytes: [u8],
+) -> RunRawOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    if envp.len() > 0 { cmd.env = .Some(envp.to_vec()) }
+    let eff_timeout = if timeout_ns == 0 { 1_000_000_000 } else { timeout_ns }
+    std.sys.timeout(mut cmd, eff_timeout)
+    let has_stdin = stdin_bytes.len() > 0
+    let opts = std.sys.SpawnOptions {
+        stdin: if has_stdin { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let start_ns = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let in_pos: u64 = 0
+    let in_closed = !has_stdin
+    let out_eof = false
+    let err_eof = false
+    let out_trunc = false
+    let err_trunc = false
+    let timed_out = false
+    let exit_code: Option<i32> = .None
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let elapsed = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+        if elapsed >= eff_timeout { timed_out = true; break }
+        let rem = eff_timeout - elapsed
+        let slice = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+        let got_data = false
+        if !in_closed {
+            let wr: Result<u64, std.sys.IoError> = try std.sys.IoChild.write_some(mut child, stdin_bytes[in_pos..stdin_bytes.len()])
+            match wr {
+                Result.Ok(n) => {
+                    if n > 0 {
+                        in_pos += n
+                        got_data = true
+                    }
+                    if in_pos >= stdin_bytes.len() {
+                        std.sys.IoChild.close_stdin(mut child)
+                        in_closed = true
+                    }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .WouldBlock | .TimedOut => {}
+                        _ => {
+                            std.sys.IoChild.close_stdin(mut child)
+                            in_closed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !out_eof {
+            chunk.clear()
+            let read_slice = if !in_closed { 0 } else if err_eof { slice } else { 0 }
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, read_slice)
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 { out_eof = true } else { append_bounded(mut out_buf, chunk.view_of(), capture_limit, mut out_trunc); got_data = true }
+                }
+                Result.Err(e) => {
+                    match e.kind { .TimedOut | .WouldBlock => {}, _ => { out_trunc = true; out_eof = true } }
+                }
+            }
+        }
+        if !err_eof {
+            chunk.clear()
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0)
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 { err_eof = true } else { append_bounded(mut err_buf, chunk.view_of(), capture_limit, mut err_trunc); got_data = true }
+                }
+                Result.Err(e) => {
+                    match e.kind { .TimedOut | .WouldBlock => {}, _ => { err_trunc = true; err_eof = true } }
+                }
+            }
+        }
+        let now2 = std.sys.Clock.now()
+        let el2 = if now2 >= start_ns { now2 - start_ns } else { 0 }
+        if el2 >= eff_timeout { timed_out = true; break }
+        let rem2 = eff_timeout - el2
+        let wait_ns = if out_eof && err_eof && in_closed {
+            rem2
+        } else if got_data {
+            0
+        } else if !in_closed {
+            let short_slice: u64 = 2_000_000
+            if rem2 < short_slice { rem2 } else { short_slice }
+        } else if rem2 < POLL_SLICE_NS {
+            rem2
+        } else {
+            POLL_SLICE_NS
+        }
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut child, wait_ns)
+        match w {
+            Result.Ok(.Some(ex)) => {
+                exit_code = exit_to_code(ex)
+                if !in_closed {
+                    std.sys.IoChild.close_stdin(mut child)
+                    in_closed = true
+                }
+                if !(out_eof && err_eof) {
+                    let now_d = std.sys.Clock.now()
+                    let el_d = if now_d >= start_ns { now_d - start_ns } else { 0 }
+                    let rem_d = if el_d >= eff_timeout { 0 } else { eff_timeout - el_d }
+                    let drain_cap = if rem_d < POST_EXIT_DRAIN_NS { rem_d } else { POST_EXIT_DRAIN_NS }
+                    drain_raw_after_exit(mut child, mut out_buf, mut err_buf, mut chunk, capture_limit, drain_cap, mut out_eof, mut err_eof, mut out_trunc, mut err_trunc)
+                }
+                break
+            }
+            Result.Ok(.None) => { if out_eof && err_eof && in_closed { timed_out = true; break } }
+            Result.Err(e) => {
+                match e.kind { .TimedOut => { timed_out = true }, _ => { if !out_eof { out_trunc = true }; if !err_eof { err_trunc = true } } }
+                break
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    let end_ns = std.sys.Clock.now()
+    let duration_us = if end_ns >= start_ns { (end_ns - start_ns) / 1000 } else { 0 }
+    RunRawOutput {
+        exit_code,
+        stdout: std.bytes.Bytes.into_vec(move out_buf),
+        stderr: std.bytes.Bytes.into_vec(move err_buf),
+        timed_out, duration_us,
+        stdout_truncated: out_trunc, stderr_truncated: err_trunc,
+    }
+}
+
+/// Runs a subprocess with explicit `envp`, `own_group: true`, and raw byte capture (empty stdin).
+pub fn run_command_raw_env(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    envp: [str],
+    capture_limit: u64,
+) -> RunRawOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_command_raw_env_stdin(program, args, cwd, timeout_ns, envp, capture_limit, [])?
+}
+
+/// Parses a strict `blood <X.Y.Z>` version token from a `--version` banner.
+pub fn parse_blood_banner_semver(banner: str) -> Option<str> {
+    let first = ""
+    for line in banner.lines() {
+        let t = line.trim()
+        if !t.is_empty() { first = t; break }
+    }
+    if first.is_empty() { return .None }
+    let toks: Vec<str> = []
+    let cur = ""
+    for i in 0u64..first.len() {
+        let b = first.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if !cur.is_empty() { toks.push(cur.clone()); cur = "" }
+        } else {
+            let v: view str = first[i..i + 1]
+            cur.push(v)
+        }
+    }
+    if !cur.is_empty() { toks.push(cur) }
+    if toks.len() < 2 || toks[0] != "blood" { return .None }
+    let ver = toks[1].clone()
+    let vr: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(ver)
+    if (vr) is Result.Ok(_) { .Some(ver) } else { .None }
+}
+
+/// Resolves an executable name or path via `PATH` to an absolute regular file path.
+pub fn resolve_executable_on_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if bin.trim().is_empty() || has_nul_byte(bin) {
+        return .None
+    }
+    if bin.contains("/") {
+        let rr: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(bin)
+        let Result.Ok(resolved) = rr else { return .None }
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))
+        match st_r {
+            Result.Ok(st) => {
+                if st.kind == .File && (st.mode.to_u32() & 73u32) != 0u32 {
+                    return .Some(resolved)
+                }
+            }
+            Result.Err(_) => {}
+        }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for dir in path_env.split(":") {
+        if !dir.starts_with("/") { continue }
+        let cand = std.path.join(dir, bin)
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))
+        if (st_r) is Result.Ok(st) {
+            if st.kind == .File && (st.mode.to_u32() & 73u32) != 0u32 {
+                let res_r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cand)
+                if (res_r) is Result.Ok(rp) { return .Some(rp) }
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the candidate `blood` compiler path once so probing and build gates execute the same binary.
+pub fn resolve_blood_compiler(blood: str) -> str needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    if blood.trim().is_empty() || has_nul_byte(blood) {
+        fail transfusion.util.MsgError { msg: "invalid --blood compiler path" }
+    }
+    if blood.contains("/") {
+        let resolved = try { std.sys.Fs.resolve(blood)? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to resolve blood compiler '${blood}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to stat blood compiler '${resolved}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if st.kind != .File {
+            fail transfusion.util.MsgError { msg: "blood compiler '${resolved}' is not a regular file" }
+        }
+        return resolved
+    }
+    if (resolve_executable_on_path(blood)) is .Some(rp) {
+        return rp
+    }
+    fail transfusion.util.MsgError { msg: "blood compiler '${blood}' not found on PATH" }
+}
+
+/// Resolves and probes the candidate compiler dynamically, accepting any Blood toolchain `>= 0.0.30`.
+pub fn verify_blood_compiler(blood: str, timeout_ns: u64) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let resolved = resolve_blood_compiler(blood)?
+    let probe_ns = if timeout_ns < 10_000_000_000 { timeout_ns } else { 10_000_000_000 }
+    let res = try {
+        transfusion.util.run_blood_timeout_mode(resolved, ["--version"], "", probe_ns, true)?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to probe blood compiler '${resolved}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if res.timed_out || res.stdout_truncated || res.stderr_truncated || res.exit_code != .Some(0) {
+        fail transfusion.util.MsgError { msg: "blood compiler probe failed or truncated for '${resolved}'" }
+    }
+    let .Some(ver) = parse_blood_banner_semver(res.stdout) else {
+        fail transfusion.util.MsgError { msg: "unsupported Blood compiler version '${res.stdout.trim()}' (expected blood >= 0.0.30)" }
+    }
+    if transfusion.packs.compare_semver(ver, "0.0.30") < 0 {
+        fail transfusion.util.MsgError { msg: "unsupported Blood compiler version '${ver}' (transfusion port requires blood >= 0.0.30)" }
+    }
+    (resolved, ver)
+}
+
+/// Resolved, validated output and artifact destinations checked before any writes occur.
+pub struct ValidatedPaths {
+    pub out_canon: str,
+    pub card_path: Option<str>,
+    pub report_path: Option<str>,
+    pub publish_bin: str,
+}
+
+/// Resolved input files that output directories and artifacts must never overwrite.
+pub struct ProtectedInputs {
+    pub blood_bin: str,
+    pub donor_bin: Option<str>,
+    pub case_file: Option<str>,
+    pub stdin_file: Option<str> = .None,
+    pub extra_input_files: Vec<str> = [],
+}
+
+priv struct ArtifactGuard {
+    source_canon: str,
+    is_single: bool,
+    out_norm: str,
+    publish_dir: str,
+    publish_bin: str,
+    blood_bin: str,
+    donor_bin_opt: Option<str>,
+    case_file_opt: Option<str>,
+    stdin_file_opt: Option<str>,
+    extra_inputs: Vec<str>,
+}
+
+priv fn validate_artifact_dest(label: str, dest: str, g: ArtifactGuard) fails { transfusion.util.MsgError } {
+    let flavor = std.path.host_flavor()
+    if dest == g.source_canon {
+        fail transfusion.util.MsgError { msg: "${label} must not overwrite donor source" }
+    }
+    if dest == g.blood_bin {
+        fail transfusion.util.MsgError { msg: "${label} must not overwrite --blood compiler executable" }
+    }
+    if (g.donor_bin_opt) is .Some(dbin) {
+        if dest == dbin {
+            fail transfusion.util.MsgError { msg: "${label} must not overwrite --donor-bin executable" }
+        }
+    }
+    if (g.case_file_opt) is .Some(cf) {
+        if dest == cf {
+            fail transfusion.util.MsgError { msg: "${label} must not overwrite --case-file input" }
+        }
+    }
+    if (g.stdin_file_opt) is .Some(sf) {
+        if dest == sf {
+            fail transfusion.util.MsgError { msg: "${label} must not overwrite --stdin input" }
+        }
+    }
+    for ef in g.extra_inputs {
+        if dest == ef {
+            fail transfusion.util.MsgError { msg: "${label} must not overwrite case stdin_file input" }
+        }
+    }
+    if !g.is_single && (std.path.is_under_in(flavor, dest, g.source_canon) || std.path.is_under_in(flavor, g.source_canon, dest)) {
+        fail transfusion.util.MsgError { msg: "${label} must not overlap donor source directory" }
+    }
+    if dest == g.out_norm || std.path.is_under_in(flavor, g.out_norm, dest) {
+        fail transfusion.util.MsgError { msg: "${label} must not overlap --out directory" }
+    }
+    if dest == g.publish_dir || dest == g.publish_bin || std.path.is_under_in(flavor, dest, g.publish_dir) || std.path.is_under_in(flavor, g.publish_dir, dest) {
+        fail transfusion.util.MsgError { msg: "${label} must not overlap built executable path under target/" }
+    }
+    if std.path.is_under_in(flavor, dest, g.out_norm) {
+        let base = transfusion.util.path_file_name(dest)
+        if base.ends_with(".blood") || base == "package.lock" || base == "PORT_PROMPT.md" || base == "port-brief.json" {
+            fail transfusion.util.MsgError { msg: "${label} must not overwrite Blood source or metadata '${base}' in --out" }
+        }
+    }
+}
+
+priv fn resolve_future_path(p: str) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+    match st_res {
+        Result.Ok(st) => {
+            if st.kind == .Symlink {
+                fail transfusion.util.MsgError { msg: "refusing symlink path '${p}'" }
+            }
+            try { std.sys.Fs.resolve(p)? } catch {
+                e => fail transfusion.util.MsgError { msg: "failed to resolve '${p}': ${transfusion.util.fmt_io_err(e)}" }
+            }
+        }
+        Result.Err(e) => {
+            if e.kind != .NotFound {
+                fail transfusion.util.MsgError { msg: "failed to stat '${p}': ${transfusion.util.fmt_io_err(e)}" }
+            }
+            let parent = transfusion.util.path_parent_or_dot(p)
+            let name = transfusion.util.path_file_name(p)
+            if parent == p || name.is_empty() {
+                return std.path.normalize(p)
+            }
+            let rp = resolve_future_path(parent)?
+            std.path.join(rp, name)
+        }
+    }
+}
+
+/// Validates donor overlap, symlink refusal, input file protection, and artifact aliases BEFORE creating any files.
+pub fn validate_paths_before_write(
+    source_canon: str,
+    is_single: bool,
+    out_dir: str,
+    pkg_name: str,
+    inputs: ProtectedInputs,
+    card_svg: Option<str>,
+    report_file: Option<str>,
+) -> ValidatedPaths needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let out_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(out_dir)
+    if (out_res) is Result.Ok(st) {
+        if st.kind != .Dir {
+            fail transfusion.util.MsgError { msg: "--out path '${out_dir}' must be a regular directory (not a file or symlink)" }
+        }
+    }
+    let out_norm = resolve_future_path(out_dir)?
+    let flavor = std.path.host_flavor()
+    if !is_single && (out_norm == source_canon || std.path.is_under_in(flavor, out_norm, source_canon) || std.path.is_under_in(flavor, source_canon, out_norm)) {
+        fail transfusion.util.MsgError { msg: "refusing --out overlapping donor source directory" }
+    }
+    if is_single && (out_norm == source_canon || std.path.is_under_in(flavor, source_canon, out_norm)) {
+        fail transfusion.util.MsgError { msg: "refusing --out overlapping donor source file" }
+    }
+    if out_norm == inputs.blood_bin || std.path.is_under_in(flavor, inputs.blood_bin, out_norm) {
+        fail transfusion.util.MsgError { msg: "refusing --out overlapping --blood compiler executable" }
+    }
+    if (inputs.donor_bin) is .Some(dbin) {
+        if out_norm == dbin || std.path.is_under_in(flavor, dbin, out_norm) {
+            fail transfusion.util.MsgError { msg: "refusing --out overlapping --donor-bin executable" }
+        }
+    }
+    if (inputs.case_file) is .Some(cf) {
+        if out_norm == cf || std.path.is_under_in(flavor, cf, out_norm) {
+            fail transfusion.util.MsgError { msg: "refusing --out overlapping --case-file input" }
+        }
+    }
+    if (inputs.stdin_file) is .Some(sf) {
+        if out_norm == sf || std.path.is_under_in(flavor, sf, out_norm) {
+            fail transfusion.util.MsgError { msg: "refusing --out overlapping --stdin input" }
+        }
+    }
+    for ef in inputs.extra_input_files {
+        if out_norm == ef || std.path.is_under_in(flavor, ef, out_norm) {
+            fail transfusion.util.MsgError { msg: "refusing --out overlapping case stdin_file input" }
+        }
+    }
+    let publish_dir = std.path.join(out_norm, "target")
+    let publish_bin = std.path.join(publish_dir, pkg_name)
+    let card_norm: Option<str> = match card_svg { .Some(p) => .Some(resolve_future_path(p)?), .None => .None }
+    let rep_norm: Option<str> = match report_file { .Some(p) => .Some(resolve_future_path(p)?), .None => .None }
+    match (card_norm, rep_norm) {
+        (.Some(c), .Some(r)) if c == r => fail transfusion.util.MsgError { msg: "--card and --report must not point to the same path" }
+        _ => {}
+    }
+    let guard = ArtifactGuard {
+        source_canon: source_canon.clone(), is_single, out_norm: out_norm.clone(),
+        publish_dir, publish_bin: publish_bin.clone(), blood_bin: inputs.blood_bin.clone(),
+        donor_bin_opt: inputs.donor_bin.clone(), case_file_opt: inputs.case_file.clone(),
+        stdin_file_opt: inputs.stdin_file.clone(), extra_inputs: inputs.extra_input_files.clone(),
+    }
+    if (card_norm) is .Some(c) {
+        validate_artifact_dest("--card", c, guard)?
+    }
+    if (rep_norm) is .Some(r) {
+        validate_artifact_dest("--report", r, guard)?
+    }
+    ValidatedPaths { out_canon: out_norm, card_path: card_norm, report_path: rep_norm, publish_bin }
+}
+
+priv fn collect_tree_digests(root: str, cur: str, rel: str, depth: u64, mut visited: u64, mut lines: Vec<str>) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if depth > MAX_WALK_DEPTH { fail transfusion.util.MsgError { msg: "directory depth exceeded hash limit (${MAX_WALK_DEPTH})" } }
+    let entries = try { std.sys.Fs.list(cur)? } catch { e => fail transfusion.util.MsgError { msg: "failed to list '${cur}': ${transfusion.util.fmt_io_err(e)}" } }
+    for e in entries {
+        visited += 1
+        if visited > MAX_VISITED_ENTRIES { fail transfusion.util.MsgError { msg: "visited entry limit exceeded (${MAX_VISITED_ENTRIES})" } }
+        let full = std.path.join(cur, e.name)
+        let rpath = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        let st = try { std.sys.Fs.stat(full)? } catch { err => fail transfusion.util.MsgError { msg: "failed to stat '${full}': ${transfusion.util.fmt_io_err(err)}" } }
+        match st.kind {
+            .Symlink => { fail transfusion.util.MsgError { msg: "refusing symlink '${rpath}' inside validated snapshot" } }
+            .Dir => { collect_tree_digests(root, full, rpath, depth + 1, mut visited, mut lines)? }
+            .File => {
+                let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(full, MAX_PERSIST_BIN_BYTES)? } catch {
+                    err => fail transfusion.util.MsgError { msg: "failed to read '${full}': ${transfusion.util.fmt_io_err(err)}" }
+                }
+                let h = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+                lines.push("${rpath}\t${bytes.len()}\t${h}")
+            }
+            .Other => { fail transfusion.util.MsgError { msg: "unexpected non-regular entry '${rpath}' inside validated snapshot" } }
+        }
+    }
+}
+
+/// Computes a deterministic BLAKE3 digest of all file paths and contents under a validated snapshot directory.
+pub fn hash_tree_blake3(root: str) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let lines: Vec<str> = []
+    let visited: u64 = 0
+    collect_tree_digests(root, root, "", 0, mut visited, mut lines)?
+    for i in 1u64..lines.len() {
+        let key = lines[i].clone()
+        let j = i
+        while j > 0 && lines[j - 1] > key {
+            lines[j] = lines[j - 1].clone()
+            j -= 1
+        }
+        lines[j] = key
+    }
+    let joined = std.text.join(lines, "\n")
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(joined).view_of()))
+}
+
+/// Writes a regular non-symlink file atomically with strict `0600` permissions.
+pub fn write_private_file(path: str, text: str) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(path, std.bytes.of_str(text).view_of(), .Some(384u32))
+    if (wr) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to write '${path}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+}
+
+/// Filtering policy for isolated directory snapshots.
+@derive(Copy, Eq)
+pub enum SnapshotMode {
+    BloodOnly,
+    CargoSource,
+    GoSource,
+    DonorSource,
+}
+
+priv fn copy_dir_snapshot_confined(src_root_canon: str, src: str, dst: str, depth: u64, mut visited: u64, mode: SnapshotMode) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if depth > MAX_WALK_DEPTH { fail transfusion.util.MsgError { msg: "directory depth exceeded snapshot limit (${MAX_WALK_DEPTH})" } }
+    let flavor = std.path.host_flavor()
+    let cur_st = try { std.sys.Fs.stat(src)? } catch { e => fail transfusion.util.MsgError { msg: "failed to stat snapshot dir '${src}': ${transfusion.util.fmt_io_err(e)}" } }
+    if cur_st.kind != .Dir { fail transfusion.util.MsgError { msg: "refusing non-directory or symlink '${src}' in snapshot" } }
+    let cur_canon = try { std.sys.Fs.resolve(src)? } catch { e => fail transfusion.util.MsgError { msg: "failed to resolve snapshot dir '${src}': ${transfusion.util.fmt_io_err(e)}" } }
+    if cur_canon != src_root_canon && !std.path.is_under_in(flavor, cur_canon, src_root_canon) {
+        fail transfusion.util.MsgError { msg: "refusing directory escape outside snapshot root '${src}'" }
+    }
+    let mkr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dst)
+    if (mkr) is Result.Err(e) { fail transfusion.util.MsgError { msg: "failed to create snapshot dir '${dst}': ${transfusion.util.fmt_io_err(e)}" } }
+    let entries = try { std.sys.Fs.list(cur_canon)? } catch { e => fail transfusion.util.MsgError { msg: "failed to list '${cur_canon}': ${transfusion.util.fmt_io_err(e)}" } }
+    for e in entries {
+        visited += 1
+        if visited > MAX_VISITED_ENTRIES { fail transfusion.util.MsgError { msg: "visited entry limit exceeded (${MAX_VISITED_ENTRIES})" } }
+        let skip = match mode {
+            .BloodOnly => transfusion.util.should_skip_dir(e.name) || e.name == "dist" || e.name == "build"
+            .CargoSource => e.name == ".git" || e.name == ".crew" || e.name == ".target" || e.name == "target"
+            .GoSource => e.name == ".git" || e.name == ".crew" || e.name == ".target"
+            .DonorSource => e.name == ".git" || e.name == ".crew" || e.name == ".target" || e.name == "target" || e.name == "node_modules" || e.name == "__pycache__" || e.name == ".venv" || e.name == "zig-out" || e.name == ".zig-cache"
+        }
+        if skip { continue }
+        let sp = std.path.join(cur_canon, e.name)
+        let dp = std.path.join(dst, e.name)
+        let st = try { std.sys.Fs.stat(sp)? } catch { err => fail transfusion.util.MsgError { msg: "failed to stat '${sp}': ${transfusion.util.fmt_io_err(err)}" } }
+        match st.kind {
+            .Symlink => { fail transfusion.util.MsgError { msg: "refusing symlink '${e.name}' inside snapshot source" } }
+            .Dir => {
+                let sp_canon = try { std.sys.Fs.resolve(sp)? } catch { err => fail transfusion.util.MsgError { msg: "failed to resolve '${sp}': ${transfusion.util.fmt_io_err(err)}" } }
+                if !std.path.is_under_in(flavor, sp_canon, src_root_canon) {
+                    fail transfusion.util.MsgError { msg: "refusing escaped directory '${e.name}' inside snapshot source" }
+                }
+                let st2 = try { std.sys.Fs.stat(sp)? } catch { err => fail transfusion.util.MsgError { msg: "failed to re-stat '${sp}': ${transfusion.util.fmt_io_err(err)}" } }
+                if st2.kind != .Dir { fail transfusion.util.MsgError { msg: "refusing swapped symlink '${e.name}' inside snapshot source" } }
+                copy_dir_snapshot_confined(src_root_canon, sp_canon, dp, depth + 1, mut visited, mode)?
+            }
+            .File => {
+                if mode == .BloodOnly && !e.name.ends_with(".blood") && e.name != "package.lock" { continue }
+                if st.len > MAX_PERSIST_BIN_BYTES { fail transfusion.util.MsgError { msg: "file '${e.name}' exceeds snapshot size limit" } }
+                let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(sp, MAX_PERSIST_BIN_BYTES)? } catch {
+                    err => fail transfusion.util.MsgError { msg: "failed to read '${sp}': ${transfusion.util.fmt_io_err(err)}" }
+                }
+                let fmode: u32 = if mode != .BloodOnly && (st.mode & 73u16) != 0u16 { 448u32 } else { 384u32 }
+                let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(dp, bytes.view_of(), .Some(fmode))
+                if (wr) is Result.Err(err) { fail transfusion.util.MsgError { msg: "failed to snapshot '${dp}': ${transfusion.util.fmt_io_err(err)}" } }
+            }
+            .Other => {}
+        }
+    }
+}
+
+/// Copies a regular non-symlink file tree into an isolated `0700` snapshot directory with root confinement.
+pub fn copy_dir_snapshot(src: str, dst: str, depth: u64, mut visited: u64, mode: SnapshotMode) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let st = try { std.sys.Fs.stat(src)? } catch { e => fail transfusion.util.MsgError { msg: "failed to stat snapshot root '${src}': ${transfusion.util.fmt_io_err(e)}" } }
+    if st.kind != .Dir { fail transfusion.util.MsgError { msg: "refusing non-directory or symlink snapshot root '${src}'" } }
+    let root_canon = try { std.sys.Fs.resolve(src)? } catch { e => fail transfusion.util.MsgError { msg: "failed to resolve snapshot root '${src}': ${transfusion.util.fmt_io_err(e)}" } }
+    copy_dir_snapshot_confined(root_canon, root_canon, dst, depth, mut visited, mode)?
+}
+
+/// Atomically publishes pre-verified executable bytes into `<out_canon>/target/<pkg_name>`.
+pub fn persist_verified_binary_bytes(bytes: [u8], out_canon: str, pkg_name: str) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if bytes.len() == 0 { fail transfusion.util.MsgError { msg: "verified binary is empty" } }
+    if bytes.len() > MAX_PERSIST_BIN_BYTES { fail transfusion.util.MsgError { msg: "verified binary exceeds ${MAX_PERSIST_BIN_BYTES} byte publication limit" } }
+    let target_dir = std.path.join(out_canon, "target")
+    let t_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(target_dir)
+    if (t_res) is Result.Ok(tst) {
+        if tst.kind != .Dir { fail transfusion.util.MsgError { msg: "refusing non-directory or symlink 'target' in --out" } }
+    } else {
+        let mkr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(target_dir)
+        if (mkr) is Result.Err(e) { fail transfusion.util.MsgError { msg: "failed to create target dir: ${transfusion.util.fmt_io_err(e)}" } }
+    }
+    let dest = std.path.join(target_dir, pkg_name)
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(dest, bytes, .Some(493u32))
+    if (wr) is Result.Err(e) { fail transfusion.util.MsgError { msg: "failed to publish built binary to '${dest}': ${transfusion.util.fmt_io_err(e)}" } }
+    dest
+}

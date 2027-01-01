@@ -1,0 +1,1139 @@
+namespace transfusion.port_detect
+
+pub const MAX_DONOR_FILES: u64 = 64
+pub const MAX_SINGLE_FILE_BYTES: u64 = 1_048_576
+pub const MAX_EXCERPT_BYTES: u64 = 6_144
+pub const MAX_TOTAL_EXCERPT_BYTES: u64 = 32_768
+const MAX_PREVIEW_BYTES: u64 = 2_048
+const MAX_SHEBANG_BYTES: u64 = 256
+
+/// Execution model of a built-in donor language adapter.
+@derive(Copy, Eq)
+pub enum DonorKind {
+    Compiled,
+    Interpreted,
+}
+
+/// Data-driven specification for a supported donor language.
+pub struct DonorAdapter {
+    pub id: str,
+    pub display: str,
+    pub kind: DonorKind,
+    pub aliases: Vec<str>,
+    pub extensions: Vec<str>,
+    pub manifests: Vec<str>,
+    pub entrypoints: Vec<str>,
+    pub runtime_cmd: Vec<str>,
+    pub runtime_fallbacks: Vec<str>,
+    pub shebangs: Vec<str>,
+}
+
+/// Resolved donor invocation specification (compiled binary, interpreted script, or custom command).
+pub struct DonorExec {
+    pub program: str,
+    pub prefix_args: Vec<str>,
+    pub cwd: str,
+    pub measure_bytes: u64,
+    pub mode: str,
+    pub summary: str,
+}
+
+/// Parameters for preparing a donor executable or runtime invocation.
+pub struct DonorPrepareReq {
+    pub source_canon: str,
+    pub is_single: bool,
+    pub lang: str,
+    pub pkg_name: str,
+    pub scratch_dir: str,
+    pub files: Vec<DonorFile>,
+    pub total_source_bytes: u64,
+    pub donor_bin: Option<str>,
+    pub donor_cmd: Option<str>,
+    pub build_cmd: Option<str>,
+    pub per_cmd_secs: u64,
+    pub deadline_ns: u64,
+}
+
+pub struct DonorFile {
+    pub rel_path: str,
+    pub bytes: u64,
+    pub excerpt: str,
+}
+
+pub struct PortCase {
+    pub name: str,
+    pub args: Vec<str>,
+    pub compare_json: bool = false,
+    pub allow_nonzero: bool = false,
+    pub stdin_bytes: Vec<u8> = [],
+    pub stdin_file_path: Option<str> = .None,
+    pub env_vars: Vec<str> = [],
+    pub check_stderr: bool = true,
+}
+
+pub struct CaseBaseline {
+    pub name: str,
+    pub args: Vec<str>,
+    pub compare_json: bool,
+    pub allow_nonzero: bool,
+    pub check_stderr: bool = true,
+    pub stdin_bytes: Vec<u8> = [],
+    pub stdin_preview: str = "",
+    pub env_vars: Vec<str> = [],
+    pub exit_code: Option<i32>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_raw: Vec<u8>,
+    pub stderr_raw: Vec<u8>,
+    pub stdout_blake3: str,
+    pub stderr_blake3: str = "",
+    pub stdout_preview: str,
+    pub stderr_preview: str,
+    pub duration_us: u64,
+}
+
+pub struct DonorBaseline {
+    pub lang: str,
+    pub source_path: str,
+    pub source_name: str,
+    pub files: Vec<DonorFile>,
+    pub total_source_bytes: u64,
+    pub donor_bin: str,
+    pub donor_bytes: u64,
+    pub auto_built: bool,
+    pub build_cmd_summary: str,
+    pub cases: Vec<CaseBaseline>,
+}
+
+/// Returns the data-driven donor adapter registry covering compiled and interpreted languages.
+pub fn donor_adapters() -> Vec<DonorAdapter> {
+    [
+        DonorAdapter {
+            id: "rust", display: "Rust", kind: .Compiled,
+            aliases: ["rust", "rs"], extensions: ["rs"], manifests: ["Cargo.toml"],
+            entrypoints: ["src/main.rs", "main.rs", "src/lib.rs"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "go", display: "Go", kind: .Compiled,
+            aliases: ["go", "golang"], extensions: ["go"], manifests: ["go.mod"],
+            entrypoints: ["main.go", "cmd/main.go"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "zig", display: "Zig", kind: .Compiled,
+            aliases: ["zig"], extensions: ["zig"], manifests: ["build.zig", "build.zig.zon"],
+            entrypoints: ["src/main.zig", "main.zig"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "cpp", display: "C++", kind: .Compiled,
+            aliases: ["cpp", "c++", "cc", "cxx"], extensions: ["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+            manifests: ["CMakeLists.txt", "Makefile"],
+            entrypoints: ["main.cpp", "main.cc", "src/main.cpp"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "c", display: "C", kind: .Compiled,
+            aliases: ["c"], extensions: ["c", "h"], manifests: ["Makefile", "CMakeLists.txt", "meson.build"],
+            entrypoints: ["main.c", "src/main.c"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "swift", display: "Swift", kind: .Compiled,
+            aliases: ["swift"], extensions: ["swift"], manifests: ["Package.swift"],
+            entrypoints: ["Sources/main.swift", "main.swift"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: ["swift"],
+        },
+        DonorAdapter {
+            id: "java", display: "Java", kind: .Compiled,
+            aliases: ["java"], extensions: ["java"], manifests: ["pom.xml", "build.gradle", "build.gradle.kts"],
+            entrypoints: ["Main.java", "src/Main.java"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "csharp", display: "C#", kind: .Compiled,
+            aliases: ["csharp", "c#", "cs", "dotnet"], extensions: ["cs"], manifests: ["Directory.Build.props"],
+            entrypoints: ["Program.cs", "src/Program.cs"],
+            runtime_cmd: [], runtime_fallbacks: [], shebangs: [],
+        },
+        DonorAdapter {
+            id: "python", display: "Python", kind: .Interpreted,
+            aliases: ["python", "py", "python3"], extensions: ["py"],
+            manifests: ["pyproject.toml", "requirements.txt", "setup.py"],
+            entrypoints: ["main.py", "app.py", "cli.py", "__main__.py", "src/main.py"],
+            runtime_cmd: ["python3"], runtime_fallbacks: ["python"], shebangs: ["python3", "python"],
+        },
+        DonorAdapter {
+            id: "bun", display: "Bun/TS", kind: .Interpreted,
+            aliases: ["bun", "ts", "typescript", "bun-ts"], extensions: ["ts", "tsx", "mts", "cts"],
+            manifests: ["bun.lock", "bun.lockb", "tsconfig.json", "package.json"],
+            entrypoints: ["index.ts", "main.ts", "src/index.ts", "src/main.ts", "index.js", "main.js"],
+            runtime_cmd: ["bun", "run"], runtime_fallbacks: [], shebangs: ["bun"],
+        },
+        DonorAdapter {
+            id: "node", display: "Node.js", kind: .Interpreted,
+            aliases: ["node", "nodejs", "js", "javascript"], extensions: ["js", "mjs", "cjs"],
+            manifests: ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "package.json"],
+            entrypoints: ["index.js", "main.js", "src/index.js", "src/main.js", "cli.js", "index.mjs"],
+            runtime_cmd: ["node"], runtime_fallbacks: ["nodejs"], shebangs: ["node", "nodejs"],
+        },
+        DonorAdapter {
+            id: "sh", display: "Shell", kind: .Interpreted,
+            aliases: ["sh", "posix-sh", "shell"], extensions: ["sh"], manifests: [],
+            entrypoints: ["main.sh", "run.sh", "cli.sh"],
+            runtime_cmd: ["sh"], runtime_fallbacks: [], shebangs: ["sh", "dash", "ash"],
+        },
+        DonorAdapter {
+            id: "bash", display: "Bash", kind: .Interpreted,
+            aliases: ["bash"], extensions: ["bash"], manifests: [],
+            entrypoints: ["main.bash", "run.bash", "cli.bash"],
+            runtime_cmd: ["bash"], runtime_fallbacks: [], shebangs: ["bash", "zsh"],
+        },
+        DonorAdapter {
+            id: "lua", display: "Lua", kind: .Interpreted,
+            aliases: ["lua", "luajit"], extensions: ["lua"], manifests: [],
+            entrypoints: ["main.lua", "init.lua", "cli.lua"],
+            runtime_cmd: ["lua"], runtime_fallbacks: ["luajit"], shebangs: ["lua", "luajit"],
+        },
+        DonorAdapter {
+            id: "perl", display: "Perl", kind: .Interpreted,
+            aliases: ["perl", "pl"], extensions: ["pl", "pm"], manifests: [],
+            entrypoints: ["main.pl", "cli.pl"],
+            runtime_cmd: ["perl"], runtime_fallbacks: [], shebangs: ["perl"],
+        },
+        DonorAdapter {
+            id: "ruby", display: "Ruby", kind: .Interpreted,
+            aliases: ["ruby", "rb"], extensions: ["rb"], manifests: ["Gemfile"],
+            entrypoints: ["main.rb", "app.rb", "cli.rb"],
+            runtime_cmd: ["ruby"], runtime_fallbacks: [], shebangs: ["ruby"],
+        },
+        DonorAdapter {
+            id: "php", display: "PHP", kind: .Interpreted,
+            aliases: ["php"], extensions: ["php"], manifests: ["composer.json"],
+            entrypoints: ["index.php", "main.php", "cli.php"],
+            runtime_cmd: ["php"], runtime_fallbacks: [], shebangs: ["php"],
+        },
+    ]
+}
+
+/// Looks up a built-in donor adapter by canonical id.
+pub fn find_adapter(lang: str) -> Option<DonorAdapter> {
+    for a in donor_adapters() {
+        if a.id == lang { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Normalizes an explicit `--from` language label: resolves known aliases and accepts any valid custom label.
+pub fn normalize_lang(raw: str) -> str fails { transfusion.util.MsgError } {
+    if transfusion.port_exec.has_nul_byte(raw) {
+        fail transfusion.util.MsgError { msg: "invalid NUL byte in --from language" }
+    }
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low.len() > 48 {
+        fail transfusion.util.MsgError { msg: "--from language label must be 1..=48 characters" }
+    }
+    if low == "auto" { return "auto" }
+    let first = low.byte(0)
+    let first_ok = (first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)
+    if !first_ok {
+        fail transfusion.util.MsgError { msg: "invalid --from language label '${raw}'" }
+    }
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 43u8 || b == 35u8 || b == 46u8
+        if !ok {
+            fail transfusion.util.MsgError { msg: "invalid character in --from language label '${raw}'" }
+        }
+    }
+    for a in donor_adapters() {
+        if a.id == low { return a.id.clone() }
+        for al in a.aliases {
+            if al == low { return a.id.clone() }
+        }
+    }
+    low
+}
+
+/// Allowlisted public language id: preserves known built-in adapters, maps arbitrary custom `--from` labels to `"custom"`.
+pub fn public_lang_label(lang: str) -> str {
+    if (find_adapter(lang)) is .Some(a) { return a.id.clone() }
+    "custom"
+}
+
+/// Human-readable display label for a detected or custom donor language.
+pub fn lang_display(lang: str) -> str {
+    if (find_adapter(lang)) is .Some(a) {
+        return a.display.clone()
+    }
+    lang.clone()
+}
+
+/// Sanitizes a basename into a valid lowercase Pure Blood package identifier.
+pub fn sanitize_pkg_name(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.new()
+    let prev_us = false
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        let is_alnum = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if is_alnum {
+            out.push_byte(b)
+            prev_us = false
+        } else if (b == 45 || b == 95 || b == 46 || b == 32) && out.len() > 0 && !prev_us {
+            out.push_byte(95)
+            prev_us = true
+        }
+        if out.len() >= 48 { break }
+    }
+    let s = std.bytes.Bytes.into_str_lossy(move out)
+    while s.ends_with("_") {
+        let v: view str = s[0..s.len() - 1]
+        s = v.to_owned()
+    }
+    if s.is_empty() { return "ported_app" }
+    let first = s.byte(0)
+    if first >= 48 && first <= 57 { return "port_${s}" }
+    s
+}
+
+priv fn ext_lang(p: str) -> Option<str> {
+    let ext = std.text.ascii_lower_str(transfusion.util.path_extension(p))
+    if ext.is_empty() { return .None }
+    for a in donor_adapters() {
+        for e in a.extensions {
+            if e == ext { return .Some(a.id.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn match_shebang_token(tok: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tok.trim())
+    if low.is_empty() { return .None }
+    let adapters = donor_adapters()
+    for a in adapters {
+        for sb in a.shebangs {
+            if low == sb { return .Some(a.id.clone()) }
+        }
+    }
+    // Strip trailing version numbers like python3.12, lua5.4, ruby3.3, node20, php8.3.
+    let cut = low.len()
+    while cut > 0 {
+        let b = low.byte(cut - 1)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            cut -= 1
+        } else {
+            break
+        }
+    }
+    if cut > 0 && cut < low.len() {
+        let stem_v: view str = low[0..cut]
+        let stem = stem_v.to_owned()
+        for a in adapters {
+            for sb in a.shebangs {
+                if stem == sb { return .Some(a.id.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Detects a scripting language from a `#!` shebang header on a regular file (even without an extension).
+pub fn detect_shebang_lang(file_path: str) -> Option<str> needs { std.sys.Fs } {
+    let rd: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(file_path, MAX_SINGLE_FILE_BYTES)
+    let Result.Ok(raw) = rd else { return .None }
+    let data = raw.view_of()
+    if data.len() < 3 || data[0] != 35u8 || data[1] != 33u8 { return .None }
+    let cap = if data.len() < MAX_SHEBANG_BYTES { data.len() } else { MAX_SHEBANG_BYTES }
+    let end: u64 = 2
+    while end < cap && data[end] != 10u8 && data[end] != 13u8 { end += 1 }
+    let line_b = std.bytes.Bytes.with_capacity(end - 2)
+    line_b.push_bytes(data[2..end])
+    let line = std.bytes.Bytes.into_str_lossy(move line_b).trim()
+    if line.is_empty() { return .None }
+    let toks: Vec<str> = []
+    let cur = ""
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if !cur.is_empty() { toks.push(cur.clone()); cur = "" }
+        } else {
+            let v: view str = line[i..i + 1]
+            cur.push(v)
+        }
+    }
+    if !cur.is_empty() { toks.push(cur) }
+    if toks.len() == 0 { return .None }
+    let first_base = transfusion.util.path_file_name(toks[0])
+    if first_base == "env" {
+        let idx: u64 = 1
+        while idx < toks.len() {
+            let t = toks[idx]
+            if t.starts_with("-") || t.contains("=") {
+                idx += 1
+                continue
+            }
+            return match_shebang_token(transfusion.util.path_file_name(t))
+        }
+        return .None
+    }
+    match_shebang_token(first_base)
+}
+
+priv fn is_source_ext_for(p: str, lang: str) -> bool {
+    let name = transfusion.util.path_file_name(p)
+    if (find_adapter(lang)) is .Some(a) {
+        for m in a.manifests {
+            if name == m { return true }
+        }
+        let ext = std.text.ascii_lower_str(transfusion.util.path_extension(p))
+        for e in a.extensions {
+            if ext == e { return true }
+        }
+        if lang == "bun" && (ext == "js" || ext == "mjs" || ext == "cjs") { return true }
+        return false
+    }
+    // Custom donor language: accept regular text files (skipping obvious binary extensions).
+    let ext = std.text.ascii_lower_str(transfusion.util.path_extension(p))
+    match ext {
+        "o" | "a" | "so" | "dylib" | "dll" | "exe" | "class" | "jar" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "zip" | "gz" | "tar" | "xz" | "wasm" | "k2" => false
+        _ => true
+    }
+}
+
+priv fn should_skip_port_dir(name: str) -> bool {
+    transfusion.util.should_skip_dir(name) || name == "dist" || name == "build" || name == "__pycache__" || name == ".venv" || name == "venv" || name == "zig-out" || name == ".zig-cache"
+}
+
+priv fn walk_port_files(root: str, depth: u64, mut visited: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if depth > transfusion.port_exec.MAX_WALK_DEPTH {
+        fail transfusion.util.MsgError { msg: "source directory exceeds maximum walk depth (${transfusion.port_exec.MAX_WALK_DEPTH})" }
+    }
+    if transfusion.util.is_regular_nofollow(root) {
+        out.push(root.clone())
+        return
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(root)
+    let Result.Ok(st) = st_res else { return }
+    if st.kind != .Dir { return }
+    let entries = try { std.sys.Fs.list(root)? } catch { e => fail transfusion.util.MsgError { msg: "failed to list '${root}': ${transfusion.util.fmt_io_err(e)}" } }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        visited += 1
+        if visited > transfusion.port_exec.MAX_VISITED_ENTRIES {
+            fail transfusion.util.MsgError { msg: "source directory exceeds entry scan budget (${transfusion.port_exec.MAX_VISITED_ENTRIES}); pass --donor-bin or --donor-cmd" }
+        }
+        let full = std.path.join(root, name)
+        let cst: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(full)
+        match cst {
+            Result.Ok(s) => {
+                match s.kind {
+                    .Symlink => {}
+                    .Dir => {
+                        if !should_skip_port_dir(name) { walk_port_files(full, depth + 1, mut visited, mut out)? }
+                    }
+                    .File => { out.push(full) }
+                    .Other => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+}
+
+priv fn has_csproj_file(dir: str) -> bool needs { std.sys.Fs } {
+    let entries_r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let Result.Ok(entries) = entries_r else { return false }
+    for e in entries {
+        if e.name.ends_with(".csproj") || e.name.ends_with(".sln") {
+            if transfusion.util.is_regular_nofollow(std.path.join(dir, e.name)) { return true }
+        }
+    }
+    false
+}
+
+/// Detects the donor language from `--from` override, manifests, extensions, or shebangs.
+pub fn detect_lang(source_canon: str, override_lang: str) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let norm = normalize_lang(override_lang)?
+    if norm != "auto" { return norm }
+    let st = try { std.sys.Fs.stat(source_canon)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to stat source '${source_canon}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if st.kind == .File {
+        if (ext_lang(source_canon)) is .Some(l) { return l }
+        if (detect_shebang_lang(source_canon)) is .Some(l) { return l }
+        fail transfusion.util.MsgError { msg: "cannot auto-detect donor language for '${transfusion.util.path_file_name(source_canon)}'; pass --from <lang> (and --donor-cmd or --donor-bin if needed)" }
+    }
+    if st.kind != .Dir { fail transfusion.util.MsgError { msg: "source path must be a regular file or directory" } }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "Cargo.toml")) { return "rust" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "go.mod")) { return "go" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "build.zig"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "build.zig.zon")) { return "zig" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "Package.swift")) { return "swift" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "pom.xml"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "build.gradle"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "build.gradle.kts")) { return "java" }
+    if has_csproj_file(source_canon) { return "csharp" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "pyproject.toml"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "requirements.txt"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "setup.py")) { return "python" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "Gemfile")) { return "ruby" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "composer.json")) { return "php" }
+    if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "bun.lock"))
+        || transfusion.util.is_regular_nofollow(std.path.join(source_canon, "bun.lockb")) { return "bun" }
+    let has_pkg_json = transfusion.util.is_regular_nofollow(std.path.join(source_canon, "package.json"))
+    let files: Vec<str> = []
+    let visited: u64 = 0
+    walk_port_files(source_canon, 0, mut visited, mut files)?
+    if has_pkg_json {
+        if transfusion.util.is_regular_nofollow(std.path.join(source_canon, "tsconfig.json")) { return "bun" }
+        for f in files {
+            if ext_lang(f) == .Some("bun") { return "bun" }
+        }
+        return "node"
+    }
+    let adapters = donor_adapters()
+    let counts: Vec<u64> = Vec.filled(adapters.len(), 0)
+    for f in files {
+        if (ext_lang(f)) is .Some(l) {
+            for ai in 0u64..adapters.len() {
+                if adapters[ai].id == l { counts[ai] += 1; break }
+            }
+        }
+    }
+    let best_lang = ""; let best_n: u64 = 0
+    for ai in 0u64..adapters.len() {
+        if counts[ai] > best_n {
+            best_n = counts[ai]
+            best_lang = adapters[ai].id.clone()
+        }
+    }
+    if best_n > 0 { return best_lang }
+    for f in files {
+        if (detect_shebang_lang(f)) is .Some(l) { return l }
+    }
+    fail transfusion.util.MsgError { msg: "could not auto-detect donor language in directory; pass --from <lang> (and --donor-cmd or --donor-bin if needed)" }
+}
+
+priv fn file_priority(rel: str, lang: str) -> u64 {
+    let base = transfusion.util.path_file_name(rel)
+    if (find_adapter(lang)) is .Some(a) {
+        for m in a.manifests {
+            if base == m { return 0 }
+        }
+        for ep in a.entrypoints {
+            if rel == ep || base == ep { return 1 }
+        }
+    }
+    2
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    let v: view str = s[0..end]
+    "${v.to_owned()}\n... (truncated at ${end} of ${s.len()} bytes)"
+}
+
+priv fn rel_under(root: str, full: str) -> str {
+    if root == full { return transfusion.util.path_file_name(full) }
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if full.starts_with(prefix) { let v: view str = full[prefix.len()..full.len()]; v.to_owned() } else { transfusion.util.path_file_name(full) }
+}
+
+/// Safely enumerates bounded donor source excerpts for `PORT_PROMPT.md`.
+pub fn enumerate_donor_files(source_canon: str, lang: str) -> (Vec<DonorFile>, u64) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let is_single = transfusion.util.is_regular_nofollow(source_canon)
+    let raw_files: Vec<str> = []
+    let visited: u64 = 0
+    walk_port_files(source_canon, 0, mut visited, mut raw_files)?
+    let matched: Vec<str> = []
+    if is_single {
+        for f in raw_files { matched.push(f.clone()) }
+    } else {
+        for f in raw_files { if is_source_ext_for(f, lang) { matched.push(f.clone()) } }
+        if matched.len() == 0 {
+            for f in raw_files {
+                if (detect_shebang_lang(f)) == .Some(lang.clone()) { matched.push(f.clone()) }
+            }
+        }
+    }
+    if matched.len() == 0 {
+        fail transfusion.util.MsgError { msg: "no ${lang_display(lang)} source files found in donor path" }
+    }
+    matched.sort_by_key({ p => "${file_priority(rel_under(source_canon, p), lang)}:${rel_under(source_canon, p)}" })
+    let out: Vec<DonorFile> = []; let total_bytes: u64 = 0; let used_excerpt: u64 = 0
+    for f in matched {
+        if out.len() >= MAX_DONOR_FILES { break }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(f)
+        let Result.Ok(st) = st_res else { continue }
+        if st.kind != .File || st.len > MAX_SINGLE_FILE_BYTES { continue }
+        total_bytes += st.len
+        let rel = rel_under(source_canon, f)
+        let excerpt = ""
+        if used_excerpt < MAX_TOTAL_EXCERPT_BYTES {
+            let rd: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(f, MAX_SINGLE_FILE_BYTES)
+            if (rd) is Result.Ok(bytes) {
+                let tr: Result<str, Malformed> = try std.bytes.Bytes.into_str(move bytes)
+                if (tr) is Result.Ok(txt) {
+                    let rem = MAX_TOTAL_EXCERPT_BYTES - used_excerpt
+                    let cap = if rem < MAX_EXCERPT_BYTES { rem } else { MAX_EXCERPT_BYTES }
+                    excerpt = truncate_utf8(txt, cap)
+                    used_excerpt += excerpt.len()
+                }
+            }
+        }
+        out.push(DonorFile { rel_path: rel, bytes: st.len, excerpt })
+    }
+    if out.len() == 0 { fail transfusion.util.MsgError { msg: "no readable regular ${lang_display(lang)} source files found" } }
+    (out, total_bytes)
+}
+
+priv fn collect_build_tus(source_canon: str, is_single: bool, exts: [str], has_makefile: bool) -> Vec<str> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if is_single { return [source_canon.clone()] }
+    let raw: Vec<str> = []
+    let visited: u64 = 0
+    walk_port_files(source_canon, 0, mut visited, mut raw)?
+    let out: Vec<str> = []
+    let hint = if has_makefile {
+        "pass --build-cmd 'make && cp <binary> \"$$TRANSFUSION_OUT_BIN\"' or --donor-bin"
+    } else {
+        "pass --build-cmd or --donor-bin"
+    }
+    for f in raw {
+        let ext = std.text.ascii_lower_str(transfusion.util.path_extension(f))
+        let base = transfusion.util.path_file_name(f)
+        if base.ends_with("_test.go") { continue }
+        let matched = false
+        for w in exts { if ext == w { matched = true } }
+        if !matched { continue }
+        let rel = rel_under(source_canon, f)
+        if rel.contains("/") {
+            fail transfusion.util.MsgError { msg: "nested multi-directory donor layout ('${rel}'); ${hint}" }
+        }
+        out.push(f.clone())
+    }
+    if out.len() == 0 { fail transfusion.util.MsgError { msg: "no matching translation units found; ${hint}" } }
+    if out.len() > MAX_DONOR_FILES { fail transfusion.util.MsgError { msg: "donor exceeds ${MAX_DONOR_FILES} translation units; ${hint}" } }
+    out
+}
+
+priv fn parse_cargo_json_executable(stdout_text: str) -> str fails { transfusion.util.MsgError } {
+    let found: Vec<str> = []
+    for line in stdout_text.lines() {
+        let t = line.trim()
+        if !t.starts_with("{") { continue }
+        let jr: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(t)
+        let Result.Ok(tree) = jr else { continue }
+        let .Object { start, len } = tree.nodes[tree.root] else { continue }
+        let is_artifact = false; let exe: Option<str> = .None
+        for i in 0u64..len {
+            let f = tree.fields[start + i]
+            if f.key == "reason" {
+                if (tree.nodes[f.val]) is .Str { value } { if value == "compiler-artifact" { is_artifact = true } }
+            } else if f.key == "executable" {
+                if (tree.nodes[f.val]) is .Str { value } { exe = .Some(value.clone()) }
+            }
+        }
+        if is_artifact {
+            if (exe) is .Some(ep) { found.push(ep) }
+        }
+    }
+    if found.len() == 0 { fail transfusion.util.MsgError { msg: "cargo build produced no executable binary artifact; pass --donor-bin or --build-cmd" } }
+    if found.len() > 1 { fail transfusion.util.MsgError { msg: "cargo workspace produced ${found.len()} binaries; pass --donor-bin or --build-cmd" } }
+    found[0].clone()
+}
+
+priv fn resolve_pkg_json_entry(source_canon: str) -> Option<str> needs { std.sys.Fs } {
+    let pkg_p = std.path.join(source_canon, "package.json")
+    let .Some(txt) = transfusion.util.read_regular_text_nofollow(pkg_p) else { return .None }
+    let parsed_pkg: Option<transfusion.json_strict.JsonTree> = try { .Some(transfusion.json_strict.parse_strict_json(txt)?) } catch { transfusion.json_strict.JsonError { .. } => .None }
+    let .Some(tree) = parsed_pkg else { return .None }
+    let .Object { start, len } = tree.nodes[tree.root] else { return .None }
+    let keys: Vec<str> = ["module", "main", "bin"]
+    for k in keys {
+        for i in 0u64..len {
+            let f = tree.fields[start + i]
+            if f.key == k {
+                if (tree.nodes[f.val]) is .Str { value } {
+                    let cand = std.path.normalize(std.path.join(source_canon, value))
+                    if !value.starts_with("/") && !value.contains("..") && transfusion.util.is_regular_nofollow(cand) {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_interpreted_entry(source_canon: str, is_single: bool, adapter: DonorAdapter, files: [DonorFile]) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if is_single { return source_canon.clone() }
+    if adapter.id == "bun" || adapter.id == "node" {
+        if (resolve_pkg_json_entry(source_canon)) is .Some(p) { return p }
+    }
+    for ep in adapter.entrypoints {
+        let cand = std.path.join(source_canon, ep)
+        if transfusion.util.is_regular_nofollow(cand) { return cand }
+    }
+    for f in files {
+        let ext = std.text.ascii_lower_str(transfusion.util.path_extension(f.rel_path))
+        for want in adapter.extensions {
+            if ext == want { return std.path.join(source_canon, f.rel_path) }
+        }
+    }
+    if files.len() > 0 {
+        let cand = std.path.join(source_canon, files[0].rel_path)
+        if transfusion.util.is_regular_nofollow(cand) { return cand }
+    }
+    fail transfusion.util.MsgError { msg: "no ${adapter.display} entrypoint found; pass --donor-cmd" }
+}
+
+priv fn resolve_runtime_bin(adapter: DonorAdapter) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    if adapter.runtime_cmd.len() == 0 {
+        fail transfusion.util.MsgError { msg: "adapter '${adapter.id}' has no runtime command; pass --donor-cmd" }
+    }
+    let primary = adapter.runtime_cmd[0]
+    if (transfusion.port_exec.resolve_executable_on_path(primary)) is .Some(abs) {
+        return (abs, primary.clone())
+    }
+    for fb in adapter.runtime_fallbacks {
+        if (transfusion.port_exec.resolve_executable_on_path(fb)) is .Some(abs) {
+            return (abs, fb.clone())
+        }
+    }
+    fail transfusion.util.MsgError { msg: "${adapter.display} runtime '${primary}' not found on PATH; install it or pass --donor-cmd" }
+}
+
+priv fn expand_donor_placeholders(tok: str, out_bin: str, src_dir: str) -> str {
+    let s = tok.clone()
+    if !out_bin.is_empty() {
+        s = s.replace("$${TRANSFUSION_OUT_BIN}", out_bin).replace("$$TRANSFUSION_OUT_BIN", out_bin)
+    }
+    if !src_dir.is_empty() {
+        s = s.replace("$${TRANSFUSION_SRC_DIR}", src_dir).replace("$$TRANSFUSION_SRC_DIR", src_dir)
+    }
+    s
+}
+
+priv struct CustomCmdCtx {
+    base_dir: str,
+    run_cwd: str,
+    out_bin: str,
+    mode: str,
+}
+
+priv fn resolve_custom_donor_cmd(cmd_str: str, ctx: CustomCmdCtx, total_source_bytes: u64) -> DonorExec needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    let raw_argv = transfusion.port_exec.split_command_argv(cmd_str)?
+    let argv: Vec<str> = []
+    for tok in raw_argv {
+        argv.push(expand_donor_placeholders(tok, ctx.out_bin, ctx.base_dir))
+    }
+    let prog_raw = argv[0]
+    let prog = if prog_raw.contains("/") {
+        let cand = if !prog_raw.starts_with("/") && !ctx.run_cwd.is_empty() && !ctx.base_dir.is_empty() {
+            let in_snap = std.path.join(ctx.base_dir, prog_raw)
+            if !transfusion.util.is_regular_nofollow(in_snap) {
+                fail transfusion.util.MsgError { msg: "--donor-cmd relative executable '${prog_raw}' not found inside scratch build directory" }
+            }
+            let base_canon = try { std.sys.Fs.resolve(ctx.base_dir)? } catch { e => fail transfusion.util.MsgError { msg: "failed to resolve scratch dir: ${transfusion.util.fmt_io_err(e)}" } }
+            let snap_canon = try { std.sys.Fs.resolve(in_snap)? } catch { e => fail transfusion.util.MsgError { msg: "failed to resolve --donor-cmd '${prog_raw}': ${transfusion.util.fmt_io_err(e)}" } }
+            if !std.path.is_under_in(std.path.host_flavor(), snap_canon, base_canon) {
+                fail transfusion.util.MsgError { msg: "--donor-cmd relative executable '${prog_raw}' escapes scratch build directory" }
+            }
+            snap_canon
+        } else if !prog_raw.starts_with("/") && !ctx.base_dir.is_empty() && transfusion.util.path_exists(std.path.join(ctx.base_dir, prog_raw)) && !transfusion.util.path_exists(prog_raw) {
+            std.path.join(ctx.base_dir, prog_raw)
+        } else {
+            prog_raw.clone()
+        }
+        let .Some(rp) = transfusion.port_exec.resolve_executable_on_path(cand) else {
+            fail transfusion.util.MsgError { msg: "--donor-cmd executable '${prog_raw}' not found or not executable" }
+        }
+        rp
+    } else {
+        let .Some(rp) = transfusion.port_exec.resolve_executable_on_path(prog_raw) else {
+            fail transfusion.util.MsgError { msg: "--donor-cmd executable '${prog_raw}' not found on PATH" }
+        }
+        rp
+    }
+    let prefix: Vec<str> = []
+    for idx in 1u64..argv.len() {
+        let tok = argv[idx]
+        if ctx.run_cwd.is_empty() && idx == 1 && !tok.starts_with("-") && !tok.starts_with("/") && !ctx.base_dir.is_empty() && !transfusion.util.path_exists(tok) {
+            let under_src = std.path.join(ctx.base_dir, tok)
+            if transfusion.util.is_regular_nofollow(under_src) {
+                prefix.push(under_src)
+                continue
+            }
+        }
+        prefix.push(tok.clone())
+    }
+    let measure: u64 = if prefix.len() == 0 {
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prog))
+        match st_r { Result.Ok(st) => if st.len > 0 { st.len } else { total_source_bytes }, Result.Err(_) => total_source_bytes }
+    } else if total_source_bytes > 0 {
+        total_source_bytes
+    } else {
+        1
+    }
+    DonorExec { program: prog, prefix_args: prefix, cwd: ctx.run_cwd.clone(), measure_bytes: measure, mode: ctx.mode.clone(), summary: "custom: ${cmd_str}" }
+}
+
+priv fn list_regular_exec_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let vis: u64 = 0
+    if (try walk_port_files(root, 0, mut vis, mut all)) is Result.Err(_) { return [] }
+    let out: Vec<str> = []
+    for f in all {
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(f)
+        if (st_r) is Result.Ok(st) {
+            if st.kind == .File && st.len > 0 && (st.mode.to_u32() & 73u32) != 0u32 {
+                out.push(f.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn step_deadline_ns(deadline_ns: u64, per_cmd_secs: u64, phase: str) -> u64 needs { std.sys.Clock } fails { transfusion.util.MsgError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail transfusion.util.MsgError { msg: "overall port deadline exceeded before ${phase}" } }
+    let rem = deadline_ns - now
+    let cap = transfusion.util.secs_to_ns(per_cmd_secs)
+    if rem < cap { rem } else { cap }
+}
+
+priv fn run_custom_build_cmd(req: DonorPrepareReq, build_cmd: str) -> DonorExec needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if build_cmd.trim().is_empty() || transfusion.port_exec.has_nul_byte(build_cmd) {
+        fail transfusion.util.MsgError { msg: "--build-cmd must be a non-empty valid command string" }
+    }
+    let snap_dir = std.path.join(req.scratch_dir, "build-src")
+    if req.is_single {
+        try { std.sys.Fs.make_dir_all(snap_dir)? } catch { e => fail transfusion.util.MsgError { msg: "failed to create build scratch dir: ${transfusion.util.fmt_io_err(e)}" } }
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(req.source_canon, transfusion.port_exec.MAX_PERSIST_BIN_BYTES)? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to snapshot donor file: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let dst = std.path.join(snap_dir, transfusion.util.path_file_name(req.source_canon))
+        try { transfusion.util.write_atomic_mode(dst, bytes.view_of(), .Some(448u32))? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to write donor file snapshot: ${transfusion.util.fmt_io_err(e)}" }
+        }
+    } else {
+        let vis: u64 = 0
+        transfusion.port_exec.copy_dir_snapshot(req.source_canon, snap_dir, 0, mut vis, .DonorSource)?
+    }
+    let pre_execs: Set<str> = Set.new()
+    for p in list_regular_exec_files(snap_dir) { let _ = pre_execs.insert(p.clone()) }
+    let out_bin = std.path.join(req.scratch_dir, "donor-${req.pkg_name}")
+    let envp = transfusion.port_exec.build_toolchain_envp(req.scratch_dir)
+    envp.push("TRANSFUSION_OUT_BIN=${out_bin}")
+    envp.push("TRANSFUSION_SRC_DIR=${snap_dir}")
+    envp.push("TRANSFUSION_SCRATCH_DIR=${req.scratch_dir}")
+    let tmo = step_deadline_ns(req.deadline_ns, req.per_cmd_secs, "custom --build-cmd")?
+    let res = try {
+        transfusion.port_exec.run_command_raw_env("sh", ["-c", build_cmd.clone()], snap_dir, tmo, envp.view_of(), transfusion.util.MAX_CAPTURE_BYTES)?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to invoke --build-cmd: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if res.timed_out { fail transfusion.util.MsgError { msg: "custom --build-cmd timed out" } }
+    if res.exit_code != .Some(0) {
+        let detail = "${transfusion.port_exec.lossy_preview(res.stderr.view_of(), 1_024)}\n${transfusion.port_exec.lossy_preview(res.stdout.view_of(), 512)}".trim()
+        fail transfusion.util.MsgError { msg: "custom --build-cmd failed:\n${detail}" }
+    }
+    if (req.donor_cmd) is .Some(dcmd) {
+        return resolve_custom_donor_cmd(dcmd, CustomCmdCtx { base_dir: snap_dir.clone(), run_cwd: snap_dir, out_bin, mode: "build_cmd" }, req.total_source_bytes)?
+    }
+    if (req.donor_bin) is .Some(dbin) {
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dbin))? } catch {
+            e => fail transfusion.util.MsgError { msg: "donor binary missing at '${dbin}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if st.kind != .File || st.len == 0 { fail transfusion.util.MsgError { msg: "donor binary '${dbin}' is empty or not a regular file" } }
+        return DonorExec { program: dbin.clone(), prefix_args: [], cwd: "", measure_bytes: st.len, mode: "build_cmd", summary: "build-cmd + --donor-bin" }
+    }
+    let st_out: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out_bin))
+    if (st_out) is Result.Ok(st) {
+        if st.kind == .File && st.len > 0 {
+            return DonorExec { program: out_bin, prefix_args: [], cwd: "", measure_bytes: st.len, mode: "build_cmd", summary: "build-cmd: ${build_cmd}" }
+        }
+    }
+    let new_execs: Vec<str> = []
+    for p in list_regular_exec_files(snap_dir) {
+        if !pre_execs.contains(p) { new_execs.push(p.clone()) }
+    }
+    if new_execs.len() == 1 {
+        let found = new_execs[0].clone()
+        let fst = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(found))? } catch {
+            e => fail transfusion.util.MsgError { msg: "built executable missing at '${found}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        return DonorExec { program: found, prefix_args: [], cwd: "", measure_bytes: fst.len, mode: "build_cmd", summary: "build-cmd: ${build_cmd}" }
+    }
+    fail transfusion.util.MsgError { msg: "--build-cmd succeeded but produced no binary at $$TRANSFUSION_OUT_BIN (and found ${new_execs.len()} new executable(s)); write the binary to \"$$TRANSFUSION_OUT_BIN\" or pass --donor-cmd" }
+}
+
+priv fn build_compiled_donor(req: DonorPrepareReq) -> DonorExec needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let out_bin = std.path.join(req.scratch_dir, "donor-${req.pkg_name}")
+    let prog = ""; let args: Vec<str> = []; let cwd = if req.is_single { "" } else { req.source_canon.clone() }; let summary = ""
+    let is_cargo = false
+    let is_zig_build = false
+    let is_java_single = false
+    let java_classes = std.path.join(req.scratch_dir, "java-classes")
+    let java_main_class = ""
+    let zig_prefix = std.path.join(req.scratch_dir, "zig-out")
+    let has_makefile = !req.is_single && (transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "Makefile")) || transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "CMakeLists.txt")))
+
+    if req.lang == "c" {
+        let tus = collect_build_tus(req.source_canon, req.is_single, ["c"], has_makefile)?
+        prog = "gcc"; args = ["-O2", "-std=c17"]
+        if !req.is_single { args.push("-I${req.source_canon}") }
+        for t in tus { args.push(t.clone()) }
+        args.push("-o"); args.push(out_bin.clone()); args.push("-lm")
+        summary = "gcc -O2 -std=c17 (${tus.len()} file(s)) -lm"
+    } else if req.lang == "cpp" {
+        let tus = collect_build_tus(req.source_canon, req.is_single, ["cpp", "cc", "cxx"], has_makefile)?
+        prog = "g++"; args = ["-O2", "-std=c++20"]
+        if !req.is_single { args.push("-I${req.source_canon}") }
+        for t in tus { args.push(t.clone()) }
+        args.push("-o"); args.push(out_bin.clone())
+        summary = "g++ -O2 -std=c++20 (${tus.len()} file(s))"
+    } else if req.lang == "rust" {
+        let cargo_toml = std.path.join(req.source_canon, "Cargo.toml")
+        if !req.is_single && transfusion.util.is_regular_nofollow(cargo_toml) {
+            let snap_src = std.path.join(req.scratch_dir, "cargo-src")
+            let visited: u64 = 0
+            transfusion.port_exec.copy_dir_snapshot(req.source_canon, snap_src, 0, mut visited, .CargoSource)?
+            let tdir = std.path.join(req.scratch_dir, "cargo-target")
+            let has_lock = transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "Cargo.lock"))
+            prog = "cargo"
+            args = ["build", "--release"]
+            if has_lock { args.push("--locked") }
+            args.push("--message-format=json-render-diagnostics")
+            args.push("--manifest-path"); args.push(std.path.join(snap_src, "Cargo.toml"))
+            args.push("--target-dir"); args.push(tdir)
+            cwd = snap_src; is_cargo = true
+            summary = if has_lock { "cargo build --release --locked" } else { "cargo build --release" }
+        } else {
+            let tus = collect_build_tus(req.source_canon, req.is_single, ["rs"], false)?
+            if tus.len() > 1 { fail transfusion.util.MsgError { msg: "multiple standalone .rs files without Cargo.toml; pass --build-cmd or --donor-bin" } }
+            prog = "rustc"; args = ["-O", tus[0].clone(), "-o", out_bin.clone()]; summary = "rustc -O"
+        }
+    } else if req.lang == "go" {
+        prog = "go"
+        if !req.is_single && transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "go.mod")) {
+            let go_snap = std.path.join(req.scratch_dir, "go-src")
+            let visited: u64 = 0
+            transfusion.port_exec.copy_dir_snapshot(req.source_canon, go_snap, 0, mut visited, .GoSource)?
+            cwd = go_snap
+            args = ["build", "-buildvcs=false", "-o", out_bin.clone(), "."]; summary = "go build -buildvcs=false ."
+        } else {
+            let tus = collect_build_tus(req.source_canon, req.is_single, ["go"], false)?
+            args = ["build", "-buildvcs=false", "-o", out_bin.clone()]
+            for t in tus { args.push(t.clone()) }
+            summary = "go build -buildvcs=false (${tus.len()} file(s))"
+        }
+    } else if req.lang == "zig" {
+        prog = "zig"
+        if !req.is_single && transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "build.zig")) {
+            let zig_snap = std.path.join(req.scratch_dir, "zig-src")
+            let visited: u64 = 0
+            transfusion.port_exec.copy_dir_snapshot(req.source_canon, zig_snap, 0, mut visited, .DonorSource)?
+            cwd = zig_snap
+            args = ["build", "-Doptimize=ReleaseFast", "--prefix", zig_prefix.clone()]
+            is_zig_build = true
+            summary = "zig build -Doptimize=ReleaseFast"
+        } else {
+            let tus = collect_build_tus(req.source_canon, req.is_single, ["zig"], false)?
+            if tus.len() > 1 { fail transfusion.util.MsgError { msg: "multiple standalone .zig files without build.zig; pass --build-cmd or --donor-bin" } }
+            args = ["build-exe", "-OReleaseFast", tus[0].clone(), "-femit-bin=${out_bin}"]
+            summary = "zig build-exe -OReleaseFast"
+        }
+    } else if req.lang == "swift" {
+        if !req.is_single && transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "Package.swift")) {
+            fail transfusion.util.MsgError { msg: "SwiftPM Package.swift projects require --build-cmd (e.g. 'swift build -c release && cp .build/release/<bin> \"$$TRANSFUSION_OUT_BIN\"') or --donor-bin" }
+        }
+        let tus = collect_build_tus(req.source_canon, req.is_single, ["swift"], false)?
+        prog = "swiftc"; args = ["-O"]
+        for t in tus { args.push(t.clone()) }
+        args.push("-o"); args.push(out_bin.clone())
+        summary = "swiftc -O (${tus.len()} file(s))"
+    } else if req.lang == "java" {
+        if !req.is_single && (transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "pom.xml")) || transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "build.gradle")) || transfusion.util.is_regular_nofollow(std.path.join(req.source_canon, "build.gradle.kts"))) {
+            fail transfusion.util.MsgError { msg: "Maven/Gradle Java projects require --build-cmd and --donor-cmd (e.g. --donor-cmd 'java -jar target/app.jar')" }
+        }
+        let tus = collect_build_tus(req.source_canon, req.is_single, ["java"], false)?
+        if tus.len() != 1 { fail transfusion.util.MsgError { msg: "multi-file Java projects require --build-cmd and --donor-cmd" } }
+        try { std.sys.Fs.make_dir_all(java_classes)? } catch { e => fail transfusion.util.MsgError { msg: "failed to create java classes dir: ${transfusion.util.fmt_io_err(e)}" } }
+        let fname = transfusion.util.path_file_name(tus[0])
+        java_main_class = if fname.ends_with(".java") { let v: view str = fname[0..fname.len() - 5]; v.to_owned() } else { fname }
+        prog = "javac"; args = ["-d", java_classes.clone(), tus[0].clone()]
+        is_java_single = true
+        summary = "javac ${fname}"
+    } else if req.lang == "csharp" {
+        fail transfusion.util.MsgError { msg: "C#/.NET projects require --build-cmd (e.g. 'dotnet publish -c Release ...') and --donor-bin or --donor-cmd" }
+    } else {
+        fail transfusion.util.MsgError { msg: "custom donor language '${req.lang}' requires --donor-cmd, --donor-bin, or --build-cmd" }
+    }
+
+    let envp = transfusion.port_exec.build_toolchain_envp(req.scratch_dir)
+    if req.lang == "rust" {
+        envp.push("RUSTC_WRAPPER=")
+    }
+    if req.lang == "go" {
+        envp.push("GOENV=off")
+        let has_local_work = !req.is_single && transfusion.util.is_regular_nofollow(std.path.join(cwd, "go.work"))
+        if !has_local_work { envp.push("GOWORK=off") }
+    }
+    let build_tmo = step_deadline_ns(req.deadline_ns, req.per_cmd_secs, "donor build")?
+    let res = try {
+        transfusion.port_exec.run_command_raw_env(prog, args.view_of(), cwd, build_tmo, envp.view_of(), transfusion.util.MAX_CAPTURE_BYTES)?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to invoke donor compiler '${prog}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if res.timed_out { fail transfusion.util.MsgError { msg: "donor build (${summary}) timed out" } }
+    if res.exit_code != .Some(0) {
+        let detail = "${transfusion.port_exec.lossy_preview(res.stderr.view_of(), 1_024)}\n${transfusion.port_exec.lossy_preview(res.stdout.view_of(), 512)}".trim()
+        let hint = if has_makefile { "\nHint: this project has a Makefile/CMakeLists.txt; pass --build-cmd or --donor-bin." } else { "" }
+        fail transfusion.util.MsgError { msg: "donor build (${summary}) failed:\n${detail}${hint}" }
+    }
+    if is_java_single {
+        let .Some(java_bin) = transfusion.port_exec.resolve_executable_on_path("java") else {
+            fail transfusion.util.MsgError { msg: "'java' runtime not found on PATH after javac succeeded" }
+        }
+        return DonorExec {
+            program: java_bin,
+            prefix_args: ["-cp", java_classes, java_main_class.clone()],
+            cwd: "",
+            measure_bytes: if req.total_source_bytes > 0 { req.total_source_bytes } else { 1 },
+            mode: "auto_built",
+            summary: "${summary} && java ${java_main_class}",
+        }
+    }
+    if is_cargo {
+        if res.stdout_truncated {
+            fail transfusion.util.MsgError { msg: "donor cargo build stdout exceeded capture limit; refusing truncated artifact selection" }
+        }
+        let out_txt = transfusion.port_exec.strict_utf8_bytes(res.stdout.view_of()) ?? ""
+        out_bin = parse_cargo_json_executable(out_txt)?
+    } else if is_zig_build {
+        let bin_dir = std.path.join(zig_prefix, "bin")
+        let exes = list_regular_exec_files(bin_dir)
+        if exes.len() != 1 {
+            fail transfusion.util.MsgError { msg: "zig build produced ${exes.len()} executable(s) in zig-out/bin; pass --donor-bin or --build-cmd" }
+        }
+        out_bin = exes[0].clone()
+    }
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out_bin))? } catch {
+        e => fail transfusion.util.MsgError { msg: "built donor binary missing at '${out_bin}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if st.kind != .File || st.len == 0 { fail transfusion.util.MsgError { msg: "built donor binary is empty or not a regular file" } }
+    DonorExec { program: out_bin, prefix_args: [], cwd: "", measure_bytes: st.len, mode: "auto_built", summary }
+}
+
+/// Prepares the donor executable or runtime invocation according to `--build-cmd`, `--donor-cmd`,
+/// `--donor-bin`, or the data-driven language adapter registry.
+pub fn prepare_donor_exec(req: DonorPrepareReq) -> DonorExec needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if (req.build_cmd) is .Some(bcmd) {
+        return run_custom_build_cmd(req, bcmd)?
+    }
+    if (req.donor_cmd) is .Some(dcmd) {
+        let base = if req.is_single { transfusion.util.path_parent_or_dot(req.source_canon) } else { req.source_canon.clone() }
+        return resolve_custom_donor_cmd(dcmd, CustomCmdCtx { base_dir: base, run_cwd: "", out_bin: "", mode: "custom_cmd" }, req.total_source_bytes)?
+    }
+    if (req.donor_bin) is .Some(dbin) {
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dbin))? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to stat --donor-bin '${dbin}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if st.kind != .File || st.len == 0 {
+            fail transfusion.util.MsgError { msg: "--donor-bin '${dbin}' is empty or not a regular file" }
+        }
+        return DonorExec { program: dbin.clone(), prefix_args: [], cwd: "", measure_bytes: st.len, mode: "provided", summary: "provided via --donor-bin" }
+    }
+    if (find_adapter(req.lang)) is .Some(adapter) {
+        if adapter.kind == .Interpreted {
+            let entry = resolve_interpreted_entry(req.source_canon, req.is_single, adapter, req.files.view_of())?
+            let (rt_abs, rt_label) = resolve_runtime_bin(adapter)?
+            let prefix: Vec<str> = []
+            for ri in 1u64..adapter.runtime_cmd.len() {
+                prefix.push(adapter.runtime_cmd[ri].clone())
+            }
+            prefix.push(entry.clone())
+            let rel_ep = rel_under(req.source_canon, entry)
+            let rt_sum = if adapter.runtime_cmd.len() > 1 {
+                "${rt_label} ${adapter.runtime_cmd[1]} ${rel_ep}"
+            } else {
+                "${rt_label} ${rel_ep}"
+            }
+            let sz: u64 = if req.total_source_bytes > 0 { req.total_source_bytes } else { 1 }
+            return DonorExec { program: rt_abs, prefix_args: prefix, cwd: "", measure_bytes: sz, mode: "interpreted", summary: rt_sum }
+        }
+    }
+    build_compiled_donor(req)?
+}
+
+/// Joins donor prefix args and per-case CLI args into a single direct argv slice.
+pub fn combine_donor_argv(prefix_args: [str], case_args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefix_args { out.push(p.clone()) }
+    for a in case_args { out.push(a.clone()) }
+    out
+}
+
+/// Captures raw immutable golden stdout/stderr/exit/BLAKE3 baselines using a minimal clean env,
+/// per-case env overrides, piped stdin bytes, and a shared absolute deadline.
+pub fn capture_baselines(
+    donor_exec: DonorExec, cases: [PortCase], scratch_dir: str, per_cmd_secs: u64, deadline_ns: u64,
+) -> Vec<CaseBaseline> needs { std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if cases.len() == 0 { fail transfusion.util.MsgError { msg: "at least one test case is required" } }
+    let base_env = transfusion.port_exec.build_minimal_envp(scratch_dir)
+    let per_cap = transfusion.util.secs_to_ns(per_cmd_secs)
+    let out: Vec<CaseBaseline> = []
+    for c in cases {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail transfusion.util.MsgError { msg: "overall port deadline exceeded during baseline capture" } }
+        let rem = deadline_ns - now
+        let step_tmo = if rem < per_cap { rem } else { per_cap }
+        let envp = transfusion.port_exec.merge_envp(base_env.view_of(), c.env_vars.view_of())?
+        let full_args = combine_donor_argv(donor_exec.prefix_args.view_of(), c.args.view_of())
+        let res = try {
+            transfusion.port_exec.run_command_raw_env_stdin(
+                donor_exec.program, full_args.view_of(), donor_exec.cwd, step_tmo,
+                envp.view_of(), transfusion.util.MAX_CAPTURE_BYTES, c.stdin_bytes.view_of(),
+            )?
+        } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to execute donor for case '${c.name}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if res.timed_out { fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' timed out" } }
+        if res.stdout_truncated || res.stderr_truncated { fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' output exceeded capture limit" } }
+        if (res.exit_code) is .None { fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' terminated abnormally" } }
+        if !c.allow_nonzero && res.exit_code != .Some(0) {
+            fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' exited non-zero: ${transfusion.port_exec.lossy_preview(res.stderr.view_of(), 512)}" }
+        }
+        if c.compare_json {
+            let .Some(json_txt) = transfusion.port_exec.strict_utf8_bytes(res.stdout.view_of()) else {
+                fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' emitted non-UTF-8 bytes with --compare-json" }
+            }
+            let jr: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(json_txt)
+            if (jr) is Result.Err(e) {
+                fail transfusion.util.MsgError { msg: "donor baseline case '${c.name}' emitted invalid JSON with --compare-json: ${e.msg}" }
+            }
+        }
+        let hex = std.enc.hex_32(std.hash.blake3(res.stdout.view_of()))
+        let err_hex = std.enc.hex_32(std.hash.blake3(res.stderr.view_of()))
+        let out_p = transfusion.port_exec.lossy_preview(res.stdout.view_of(), MAX_PREVIEW_BYTES)
+        let err_p = transfusion.port_exec.lossy_preview(res.stderr.view_of(), 1_024)
+        let in_p = transfusion.port_exec.lossy_preview(c.stdin_bytes.view_of(), 1_024)
+        out.push(CaseBaseline {
+            name: c.name.clone(), args: c.args.clone(), compare_json: c.compare_json, allow_nonzero: c.allow_nonzero,
+            check_stderr: c.check_stderr, stdin_bytes: c.stdin_bytes.clone(), stdin_preview: in_p,
+            env_vars: c.env_vars.clone(),
+            exit_code: res.exit_code, stdout_bytes: res.stdout.len(), stderr_bytes: res.stderr.len(),
+            stdout_raw: res.stdout, stderr_raw: res.stderr, stdout_blake3: hex, stderr_blake3: err_hex,
+            stdout_preview: out_p, stderr_preview: err_p, duration_us: res.duration_us,
+        })
+    }
+    out
+}

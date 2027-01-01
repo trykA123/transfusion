@@ -1,0 +1,1326 @@
+namespace transfusion.tx_journal
+
+/// Metadata for a single snapshotted regular file inside a persistent transaction journal.
+pub struct JournalEntry {
+    pub rel_path: str,
+    pub mode: u32,
+    pub blake3: str,
+    pub size: u64,
+}
+
+/// Recorded post-upgrade digest for a file modified, created, or deleted by the transaction.
+pub struct PostFile {
+    pub rel_path: str,
+    pub blake3: str,
+    pub created: bool,
+    pub deleted: bool,
+}
+
+/// Exclusive per-repository advisory lock guarding journal creation, rollback, and undo.
+pub linear struct JournalLock {
+    lock: std.sys.Fs.Lock,
+}
+
+/// Releases an acquired `JournalLock`.
+pub fn release_lock(move jlock: JournalLock) needs { std.sys.Fs } {
+    let JournalLock { lock } = move jlock
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Outcome returned when restoring or undoing a repository from a transaction journal.
+pub struct RestoreResult {
+    pub journal_path: str,
+    pub restored: u64,
+    pub removed: u64,
+    pub errors: Vec<str>,
+}
+
+priv struct LoadedJournal {
+    tx_id: str,
+    prior_tx_id: str,
+    repo: str,
+    from: str,
+    to: str,
+    committed: bool,
+    consumed: bool,
+    member_dirs: Vec<str>,
+    entries: Vec<JournalEntry>,
+    post_files: Vec<PostFile>,
+}
+
+/// Computes a stable 16-hex-char BLAKE3 identifier for a canonical repository path.
+pub fn repo_hash(repo_canon: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(repo_canon).view_of())
+    let hex = std.enc.hex_32(digest)
+    let short: view str = hex[0..16]
+    short.to_owned()
+}
+
+/// Ensures `dir` exists as a strict `0700` non-symlink directory (masking `0o7777` to reject setuid/setgid/sticky).
+priv fn ensure_private_dir(dir: str) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir)
+    match st_res {
+        Result.Ok(st) => {
+            if st.kind != .Dir {
+                fail transfusion.util.MsgError { msg: "journal path is not a regular directory: ${dir}" }
+            }
+            if (st.mode.to_u32() & 4095u32) != 448u32 {
+                fail transfusion.util.MsgError { msg: "refusing non-0700 journal directory: ${dir}" }
+            }
+        }
+        Result.Err(e) => {
+            if e.kind != .NotFound {
+                fail transfusion.util.MsgError { msg: "failed to stat journal dir ${dir}: ${transfusion.util.fmt_io_err(e)}" }
+            }
+            let parent = transfusion.util.path_parent_or_dot(dir)
+            if parent != dir && !transfusion.util.is_dir(parent) {
+                let mkp: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+                if (mkp) is Result.Err(pe) {
+                    fail transfusion.util.MsgError { msg: "failed to create journal parent ${parent}: ${transfusion.util.fmt_io_err(pe)}" }
+                }
+            }
+            let mk: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 448u32)
+            if (mk) is Result.Err(me) {
+                let st2: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir)
+                match st2 {
+                    Result.Ok(s2) => {
+                        if s2.kind != .Dir || (s2.mode.to_u32() & 4095u32) != 448u32 {
+                            fail transfusion.util.MsgError { msg: "journal dir invalid after create race: ${dir}" }
+                        }
+                    }
+                    Result.Err(_) => {
+                        fail transfusion.util.MsgError { msg: "failed to create private journal dir ${dir}: ${transfusion.util.fmt_io_err(me)}" }
+                    }
+                }
+            }
+        }
+    }
+    let post: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir)
+    match post {
+        Result.Ok(st) => {
+            if st.kind != .Dir || (st.mode.to_u32() & 4095u32) != 448u32 {
+                fail transfusion.util.MsgError { msg: "journal dir failed strict 0700 check: ${dir}" }
+            }
+        }
+        Result.Err(e) => {
+            fail transfusion.util.MsgError { msg: "failed to verify journal dir ${dir}: ${transfusion.util.fmt_io_err(e)}" }
+        }
+    }
+}
+
+/// Validates journal base root without `..` segments, rejects symlinks on existing
+/// components, rebuilds the full candidate from the canonical deepest existing ancestor,
+/// and checks overlap between that reconstructed candidate and `repo_canon`.
+priv fn resolve_safe_journal_base(repo_canon: str, raw_root: str, sub: str) -> str needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    for seg in raw_root.split("/") {
+        if seg == ".." {
+            fail transfusion.util.MsgError { msg: "refusing '..' segment in journal root: ${raw_root}" }
+        }
+    }
+    let full = std.path.join(raw_root, sub)
+    let norm = std.path.normalize(full)
+    let flavor = std.path.host_flavor()
+    // Reject symlink on any existing intermediate/leaf component along `norm`.
+    let scan = norm.clone()
+    loop {
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(scan)
+        if (st_r) is Result.Ok(st) {
+            if st.kind == .Symlink {
+                fail transfusion.util.MsgError { msg: "refusing symlink in journal path: ${scan}" }
+            }
+        }
+        let p = transfusion.util.path_parent_or_dot(scan)
+        if p == scan { break }
+        scan = p
+    }
+    // Canonicalize deepest existing ancestor, rebuild full candidate, THEN check overlap.
+    let probe = norm.clone()
+    let missing: Vec<str> = []
+    loop {
+        if transfusion.util.path_exists(probe) {
+            let pc = try { std.sys.Fs.resolve(probe)? } catch {
+                e => fail transfusion.util.MsgError { msg: "failed to resolve journal ancestor ${probe}: ${transfusion.util.fmt_io_err(e)}" }
+            }
+            let rebuilt = pc
+            let k = missing.len()
+            while k > 0 {
+                k -= 1
+                rebuilt = std.path.join(rebuilt, missing[k])
+            }
+            if rebuilt == repo_canon
+                || std.path.is_under_in(flavor, rebuilt, repo_canon)
+                || std.path.is_under_in(flavor, repo_canon, rebuilt)
+            {
+                fail transfusion.util.MsgError { msg: "journal root must not overlap repository root: ${rebuilt}" }
+            }
+            return rebuilt
+        }
+        let parent = transfusion.util.path_parent_or_dot(probe)
+        if parent == probe {
+            fail transfusion.util.MsgError { msg: "no existing ancestor for journal root: ${full}" }
+        }
+        missing.push(transfusion.util.path_file_name(probe))
+        probe = parent
+    }
+}
+
+/// Resolves the private journal root strictly outside `repo_canon`.
+pub fn journal_root_for(repo_canon: str) -> str needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    let h = repo_hash(repo_canon)
+    let safe_base = if (std.sys.Env.var_non_empty("XDG_CACHE_HOME")) is .Some(xdg) {
+        resolve_safe_journal_base(repo_canon, xdg, "transfusion/tx-v2")?
+    } else if (std.sys.Env.var_non_empty("TMPDIR")) is .Some(td) {
+        resolve_safe_journal_base(repo_canon, td, "transfusion-tx-v2")?
+    } else {
+        resolve_safe_journal_base(repo_canon, "/tmp", "transfusion-tx-v2")?
+    }
+    ensure_private_dir(safe_base)?
+    let base_canon = try { std.sys.Fs.resolve(safe_base)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve journal root ${safe_base}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let flavor = std.path.host_flavor()
+    if base_canon == repo_canon
+        || std.path.is_under_in(flavor, base_canon, repo_canon)
+        || std.path.is_under_in(flavor, repo_canon, base_canon)
+    {
+        fail transfusion.util.MsgError { msg: "journal root must be strictly outside repository root: ${base_canon}" }
+    }
+    let repo_dir = std.path.join(base_canon, h)
+    ensure_private_dir(repo_dir)?
+    repo_dir
+}
+
+/// Returns the active snapshot directory path (`<repo_dir>/tx`).
+pub fn journal_dir_for(repo_canon: str) -> str needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    std.path.join(journal_root_for(repo_canon)?, "tx")
+}
+
+/// Acquires an exclusive per-repository lock file inside the private journal directory.
+pub fn acquire_lock(repo_canon: str) -> JournalLock needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    let rdir = journal_root_for(repo_canon)?
+    let lock_path = std.path.join(rdir, "tx.lock")
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(lock_path)
+    if (st_res) is Result.Ok(st) {
+        if st.kind != .File {
+            fail transfusion.util.MsgError { msg: "refusing non-regular lock path: ${lock_path}" }
+        }
+    }
+    let lk = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to lock journal ${lock_path}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    JournalLock { lock: move lk }
+}
+
+/// Returns true if a file should be tracked in the upgrade rollback journal.
+priv fn is_tracked_file(path: str) -> bool {
+    let name = transfusion.util.path_file_name(path)
+    name == "package.blood"
+        || name == "workspace.blood"
+        || name == "package.lock"
+        || name.ends_with(".blood")
+}
+
+/// Computes a relative path under `repo_canon` (fails closed if outside root).
+priv fn to_rel_path(repo_canon: str, full_path: str) -> str fails { transfusion.util.MsgError } {
+    if full_path == repo_canon {
+        fail transfusion.util.MsgError { msg: "unexpected repo root path as file: ${full_path}" }
+    }
+    let prefix = if repo_canon.ends_with("/") { repo_canon.clone() } else { "${repo_canon}/" }
+    if !full_path.starts_with(prefix) {
+        fail transfusion.util.MsgError { msg: "refusing path outside repo root: ${full_path}" }
+    }
+    let rel: view str = full_path[prefix.len()..full_path.len()]
+    rel.to_owned()
+}
+
+priv fn validate_confined_impl(repo_canon: str, rel: str, expect_dir_leaf: bool) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") {
+        fail transfusion.util.MsgError { msg: "unsafe relative path: ${rel}" }
+    }
+    for bi in 0u64..rel.len() {
+        if rel.byte(bi) == 0 {
+            fail transfusion.util.MsgError { msg: "NUL byte in relative path" }
+        }
+    }
+    let parts = rel.split("/")
+    let cur = repo_canon.clone()
+    let flavor = std.path.host_flavor()
+    let missing_seen = false
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\\") {
+            fail transfusion.util.MsgError { msg: "unsafe path segment in path: ${rel}" }
+        }
+        if missing_seen {
+            continue
+        }
+        cur = std.path.join(cur, seg)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cur)
+        match st_res {
+            Result.Ok(st) => {
+                if st.kind == .Symlink {
+                    fail transfusion.util.MsgError { msg: "refusing symlink component in checkout path: ${rel}" }
+                }
+                let is_last = i + 1 == parts.len()
+                if (!is_last || expect_dir_leaf) && st.kind != .Dir {
+                    fail transfusion.util.MsgError { msg: "component is not a directory: ${rel}" }
+                }
+                if is_last && !expect_dir_leaf && st.kind != .File {
+                    fail transfusion.util.MsgError { msg: "target path is not a regular file: ${rel}" }
+                }
+                let canon = try { std.sys.Fs.resolve(cur)? } catch {
+                    e => fail transfusion.util.MsgError { msg: "failed to resolve ${rel}: ${transfusion.util.fmt_io_err(e)}" }
+                }
+                if !std.path.is_under_in(flavor, canon, repo_canon) {
+                    fail transfusion.util.MsgError { msg: "resolved path escapes repo root: ${rel}" }
+                }
+            }
+            Result.Err(e) => {
+                if e.kind != .NotFound {
+                    fail transfusion.util.MsgError { msg: "failed to stat ${rel}: ${transfusion.util.fmt_io_err(e)}" }
+                }
+                missing_seen = true
+            }
+        }
+    }
+}
+
+/// Validates ALL relative path segments and ensures NO existing ancestor or leaf is a symlink
+/// and the leaf (if present) is a regular file strictly inside `repo_canon`.
+pub fn validate_rel_confined(repo_canon: str, rel: str) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    validate_confined_impl(repo_canon, rel, false)?
+}
+
+/// Validates ALL relative path segments and ensures NO existing ancestor or leaf is a symlink
+/// and the leaf (if present) is a directory strictly inside `repo_canon`.
+pub fn validate_dir_confined(repo_canon: str, rel: str) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    validate_confined_impl(repo_canon, rel, true)?
+}
+
+priv fn hash_bytes_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    std.enc.hex_32(digest)
+}
+
+priv fn encode_journal(j: LoadedJournal) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "schema_version"); transfusion.json_emit.val_u64(mut b, 2); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "tx_id"); transfusion.json_emit.val_str(mut b, j.tx_id); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "prior_tx_id")
+    if j.prior_tx_id.is_empty() {
+        b.push_str("null")
+    } else {
+        transfusion.json_emit.val_str(mut b, j.prior_tx_id)
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "repo"); transfusion.json_emit.val_str(mut b, j.repo); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "from"); transfusion.json_emit.val_str(mut b, j.from); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "to"); transfusion.json_emit.val_str(mut b, j.to); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "committed"); transfusion.json_emit.val_bool(mut b, j.committed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "consumed"); transfusion.json_emit.val_bool(mut b, j.consumed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "member_dirs"); transfusion.json_emit.val_str_array(mut b, 1, j.member_dirs.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "entries")
+    if j.entries.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..j.entries.len() {
+            let e = j.entries[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "rel_path"); transfusion.json_emit.val_str(mut b, e.rel_path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "mode"); transfusion.json_emit.val_u64(mut b, e.mode.to_u64()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "blake3"); transfusion.json_emit.val_str(mut b, e.blake3); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "size"); transfusion.json_emit.val_u64(mut b, e.size); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < j.entries.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "post_files")
+    if j.post_files.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..j.post_files.len() {
+            let p = j.post_files[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "rel_path"); transfusion.json_emit.val_str(mut b, p.rel_path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "blake3"); transfusion.json_emit.val_str(mut b, p.blake3); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "created"); transfusion.json_emit.val_bool(mut b, p.created); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "deleted"); transfusion.json_emit.val_bool(mut b, p.deleted); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < j.post_files.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}
+
+priv fn cleanup_dir_quiet(path: str) needs { std.sys.Fs } {
+    if transfusion.util.path_exists(path) {
+        let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+        if (rm_res) is Result.Err(_) {
+            let _: u64 = 0
+        }
+    }
+}
+
+priv fn journal_committed_and_intact(tx_dir: str) -> bool needs { std.sys.Fs } {
+    let j_res: Result<LoadedJournal, transfusion.util.MsgError> = try load_journal(std.path.join(tx_dir, "tx.json"))
+    let Result.Ok(j) = j_res else { return false }
+    if !j.committed { return false }
+    let blobs_dir = std.path.join(tx_dir, "blobs")
+    for e in j.entries {
+        let bp = std.path.join(blobs_dir, e.blake3)
+        let bytes_r: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(bp)
+        let Result.Ok(bytes) = bytes_r else { return false }
+        if hash_bytes_hex(bytes.view_of()) != e.blake3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Recovers `tx.prev -> tx` when `tx` is absent, or when `tx` is corrupt/uncommitted/missing blobs
+/// while `tx.prev` holds a valid committed journal with intact blobs.
+pub fn recover_interrupted_swap(rdir: str) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let tx_cur = std.path.join(rdir, "tx")
+    let tx_prev = std.path.join(rdir, "tx.prev")
+    if !transfusion.util.path_exists(tx_prev) {
+        return
+    }
+    if !transfusion.util.path_exists(tx_cur) {
+        if !journal_committed_and_intact(tx_prev) {
+            return
+        }
+        let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_prev, tx_cur)
+        if (rn) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to recover tx.prev -> tx: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(rdir))
+        if (sd) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to sync journal root after recovery: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        return
+    }
+    let cur_ok = journal_committed_and_intact(tx_cur)
+    let prev_ok = journal_committed_and_intact(tx_prev)
+    if !cur_ok && prev_ok {
+        cleanup_dir_quiet(tx_cur)
+        let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_prev, tx_cur)
+        if (rn) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to restore committed tx.prev -> tx: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(rdir))
+        if (sd) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to sync journal root after tx.prev restore: ${transfusion.util.fmt_io_err(e)}" }
+        }
+    }
+}
+
+/// Atomically replaces `tx` with staged `tx_new`, preserving the previous recovery point on error.
+priv fn swap_journal_dir(rdir: str, tx_new: str, tx_cur: str) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let parent_os = std.path.OsPath.from_str(rdir)
+    if !transfusion.util.path_exists(tx_cur) {
+        let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_new, tx_cur)
+        if (rn) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to activate journal: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(parent_os)
+        if (sd) is Result.Err(e) {
+            let rev: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_cur, tx_new)
+            if (rev) is Result.Err(re) {
+                fail transfusion.util.MsgError { msg: "failed to sync journal dir (${transfusion.util.fmt_io_err(e)}) and failed to revert rename (${transfusion.util.fmt_io_err(re)})" }
+            }
+            fail transfusion.util.MsgError { msg: "failed to sync journal dir (rename reverted): ${transfusion.util.fmt_io_err(e)}" }
+        }
+        return
+    }
+    let ex: Result<(), std.sys.IoError> = try std.sys.Fs.exchange(tx_new, tx_cur)
+    if (ex) is Result.Ok(_) {
+        let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(parent_os)
+        if (sd) is Result.Err(e) {
+            // Undo exchange so prior journal remains at `tx`.
+            let rev: Result<(), std.sys.IoError> = try std.sys.Fs.exchange(tx_new, tx_cur)
+            if (rev) is Result.Err(re) {
+                fail transfusion.util.MsgError { msg: "sync failed (${transfusion.util.fmt_io_err(e)}) and exchange rollback failed (${transfusion.util.fmt_io_err(re)})" }
+            }
+            fail transfusion.util.MsgError { msg: "failed to sync journal dir after swap (prior restored): ${transfusion.util.fmt_io_err(e)}" }
+        }
+        cleanup_dir_quiet(tx_new)
+        return
+    }
+    let tx_prev = std.path.join(rdir, "tx.prev")
+    cleanup_dir_quiet(tx_prev)
+    let r1: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_cur, tx_prev)
+    if (r1) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to park prior journal: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let r2: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_new, tx_cur)
+    if (r2) is Result.Err(e) {
+        let restore_r: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_prev, tx_cur)
+        if (restore_r) is Result.Err(re) {
+            fail transfusion.util.MsgError { msg: "failed to swap new journal (${transfusion.util.fmt_io_err(e)}) and failed to restore prior (${transfusion.util.fmt_io_err(re)})" }
+        }
+        let restore_sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(parent_os)
+        if (restore_sd) is Result.Err(se) {
+            fail transfusion.util.MsgError { msg: "failed to swap new journal (${transfusion.util.fmt_io_err(e)}) and failed to sync restored prior (${transfusion.util.fmt_io_err(se)})" }
+        }
+        fail transfusion.util.MsgError { msg: "failed to swap new journal (prior preserved): ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(parent_os)
+    if (sd) is Result.Err(e) {
+        let rb1: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_cur, tx_new)
+        let rb2: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_prev, tx_cur)
+        let rb_sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(parent_os)
+        if (rb1) is Result.Err(_) || (rb2) is Result.Err(_) || (rb_sd) is Result.Err(_) {
+            fail transfusion.util.MsgError { msg: "failed to sync journal dir and rollback fallback rename failed: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        fail transfusion.util.MsgError { msg: "failed to sync journal dir (prior restored): ${transfusion.util.fmt_io_err(e)}" }
+    }
+    cleanup_dir_quiet(tx_prev)
+}
+
+/// Captures a staged, durable pending snapshot into `tx.pending` outside `repo_canon`,
+/// preserving any prior committed undo journal at `tx` untouched until commit succeeds.
+/// Explicitly covers all selected workspace `member_dirs`/source dirs and asserts full
+/// coverage of `required_manifests` before writing any file.
+/// Caller should hold `acquire_lock(repo_canon)`.
+pub fn create_snapshot_with_members(
+    repo_canon: str,
+    from_ver: str,
+    to_ver: str,
+    member_dirs: [str],
+    required_manifests: [str],
+) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    let rdir = journal_root_for(repo_canon)?
+    recover_interrupted_swap(rdir)?
+    let tx_pending = std.path.join(rdir, "tx.pending")
+    let tx_new = std.path.join(rdir, "tx.new")
+    let blobs_new = std.path.join(tx_new, "blobs")
+    if transfusion.util.path_exists(tx_pending) {
+        fail transfusion.util.MsgError { msg: "existing pending transaction journal tx.pending found; recover or clean before retrying" }
+    }
+    cleanup_dir_quiet(tx_new)
+    ensure_private_dir(tx_new)?
+    ensure_private_dir(blobs_new)?
+
+    let rel_member_dirs: Vec<str> = []
+    let abs_member_dirs: Vec<str> = []
+    let seen_md: Set<str> = Set.new()
+    for md in member_dirs {
+        if md == repo_canon || md.is_empty() { continue }
+        let rel_md = to_rel_path(repo_canon, md)?
+        validate_dir_confined(repo_canon, rel_md)?
+        if seen_md.insert(rel_md.clone()) {
+            rel_member_dirs.push(rel_md)
+            abs_member_dirs.push(md.clone())
+        }
+    }
+
+    let files: Vec<str> = []
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files_with_extra_dirs(repo_canon, abs_member_dirs.view_of(), mut files)
+    if (wr) is Result.Err(e) {
+        cleanup_dir_quiet(tx_new)
+        fail transfusion.util.MsgError { msg: "failed to walk repo ${repo_canon}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+
+    let seen_files: Set<str> = Set.new()
+    for f in files { let _ = seen_files.insert(f.clone()) }
+    for rm in required_manifests {
+        if seen_files.insert(rm.clone()) {
+            files.push(rm.clone())
+        }
+    }
+    files.sort()
+
+    let entries: Vec<JournalEntry> = []
+    let captured_rels: Set<str> = Set.new()
+    for full in files {
+        if !is_tracked_file(full) { continue }
+        if !transfusion.util.is_regular_nofollow(full) { continue }
+        let rel = to_rel_path(repo_canon, full)?
+        validate_rel_confined(repo_canon, rel)?
+        let mode = try { transfusion.util.file_mode_or_default(full)? } catch {
+            e => { cleanup_dir_quiet(tx_new); fail transfusion.util.MsgError { msg: "failed to stat ${rel}: ${transfusion.util.fmt_io_err(e)}" } }
+        }
+        let bytes = try { transfusion.util.read_regular_bytes_nofollow(full)? } catch {
+            e => { cleanup_dir_quiet(tx_new); fail transfusion.util.MsgError { msg: "failed to read ${rel}: ${transfusion.util.fmt_io_err(e)}" } }
+        }
+        let digest = hash_bytes_hex(bytes.view_of())
+        let blob_path = std.path.join(blobs_new, digest)
+        if !transfusion.util.path_exists(blob_path) {
+            let bw: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(blob_path, bytes.view_of(), .Some(384u32))
+            if (bw) is Result.Err(e) {
+                cleanup_dir_quiet(tx_new)
+                fail transfusion.util.MsgError { msg: "failed to write journal blob: ${transfusion.util.fmt_io_err(e)}" }
+            }
+        }
+        let _ = captured_rels.insert(rel.clone())
+        entries.push(JournalEntry { rel_path: rel, mode, blake3: digest, size: bytes.len() })
+    }
+
+    // Assert full coverage of all selected manifests BEFORE committing the snapshot.
+    for rm in required_manifests {
+        let rm_rel = to_rel_path(repo_canon, rm)?
+        if !captured_rels.contains(rm_rel) {
+            cleanup_dir_quiet(tx_new)
+            fail transfusion.util.MsgError { msg: "snapshot missing required manifest before write: ${rm_rel}" }
+        }
+    }
+
+    // Compute a unique tx_id strictly distinct from any existing committed `tx` journal,
+    // recording `prior_tx_id` so 2-journal crash recovery can formally decide which is newer.
+    let prior_id = match try load_journal(std.path.join(std.path.join(rdir, "tx"), "tx.json")) {
+        Result.Ok(pj) => if pj.committed { pj.tx_id } else { "" }
+        Result.Err(_) => ""
+    }
+    let id_buf = std.bytes.Bytes.new()
+    id_buf.push_str("tx|${repo_canon}|${from_ver}|${to_ver}|prev:${prior_id}|")
+    for e in entries {
+        id_buf.push_str("${e.rel_path}:${e.blake3};")
+    }
+    let tx_id = hash_bytes_hex(id_buf.view_of())
+
+    let j = LoadedJournal {
+        tx_id: tx_id.clone(),
+        prior_tx_id: prior_id,
+        repo: repo_canon.clone(),
+        from: from_ver.clone(),
+        to: to_ver.clone(),
+        committed: false,
+        consumed: false,
+        member_dirs: rel_member_dirs,
+        entries,
+        post_files: [],
+    }
+    let tx_json_new = std.path.join(tx_new, "tx.json")
+    let payload = "${encode_journal(j)}\n"
+    let tw: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(tx_json_new, std.bytes.of_str(payload).view_of(), .Some(384u32))
+    if (tw) is Result.Err(e) {
+        cleanup_dir_quiet(tx_new)
+        fail transfusion.util.MsgError { msg: "failed to write staged journal: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let sd1: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(blobs_new))
+    if (sd1) is Result.Err(e) {
+        cleanup_dir_quiet(tx_new)
+        fail transfusion.util.MsgError { msg: "failed to sync journal blobs dir: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let sd2: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(tx_new))
+    if (sd2) is Result.Err(e) {
+        cleanup_dir_quiet(tx_new)
+        fail transfusion.util.MsgError { msg: "failed to sync staged journal dir: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_new, tx_pending)
+    if (rn) is Result.Err(e) {
+        cleanup_dir_quiet(tx_new)
+        fail transfusion.util.MsgError { msg: "failed to activate pending journal: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let sd3: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(rdir))
+    if (sd3) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to sync journal root after pending activation: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    (std.path.join(tx_pending, "tx.json"), tx_id)
+}
+
+priv fn obj_field(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<u64> {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == key { return .Some(f.val) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn node_str(tree: transfusion.json_strict.JsonTree, idx: u64) -> Option<str> {
+    match tree.nodes[idx] { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+priv fn node_bool(tree: transfusion.json_strict.JsonTree, idx: u64) -> Option<bool> {
+    match tree.nodes[idx] { .Bool { value } => .Some(value), _ => .None }
+}
+
+priv fn node_u64(tree: transfusion.json_strict.JsonTree, idx: u64) -> Option<u64> {
+    match tree.nodes[idx] { .Number { norm } => transfusion.json_num.parse_canonical_u64(norm), _ => .None }
+}
+
+priv fn is_valid_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    std.enc.is_lower_hex(s)
+}
+
+priv fn load_journal(tx_path: str) -> LoadedJournal needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let raw = try { transfusion.util.read_regular_bytes_nofollow(tx_path)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to read journal ${tx_path}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let json_s = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        Malformed { .. } => fail transfusion.util.MsgError { msg: "journal is not valid UTF-8: ${tx_path}" }
+    }
+    let tree = try { transfusion.json_strict.parse_strict_json(json_s)? } catch {
+        e => fail transfusion.util.MsgError { msg: "invalid journal JSON: ${e.msg}" }
+    }
+    let (.Some(repo_i), .Some(arr_i)) = (obj_field(tree, tree.root, "repo"), obj_field(tree, tree.root, "entries")) else {
+        fail transfusion.util.MsgError { msg: "journal missing required fields" }
+    }
+    let .Some(repo_s) = node_str(tree, repo_i) else {
+        fail transfusion.util.MsgError { msg: "journal repo field must be string" }
+    }
+    let tx_id_s = if (obj_field(tree, tree.root, "tx_id")) is .Some(idi) { node_str(tree, idi) ?? "" } else { "" }
+    let prior_tx_id_s = match obj_field(tree, tree.root, "prior_tx_id") {
+        .Some(pi) => match tree.nodes[pi] {
+            .Str { value } => value.clone()
+            .Null => ""
+            _ => fail transfusion.util.MsgError { msg: "journal prior_tx_id field must be string or null" }
+        }
+        .None => ""
+    }
+    let from_s = if (obj_field(tree, tree.root, "from")) is .Some(fi) { node_str(tree, fi) ?? "" } else { "" }
+    let to_s = if (obj_field(tree, tree.root, "to")) is .Some(ti) { node_str(tree, ti) ?? "" } else { "" }
+    let .Some(comm_i) = obj_field(tree, tree.root, "committed") else {
+        fail transfusion.util.MsgError { msg: "journal missing required committed field" }
+    }
+    let .Some(committed) = node_bool(tree, comm_i) else {
+        fail transfusion.util.MsgError { msg: "journal committed field must be boolean" }
+    }
+    let consumed = match obj_field(tree, tree.root, "consumed") {
+        .Some(ci) => match node_bool(tree, ci) {
+            .Some(b) => b
+            .None => fail transfusion.util.MsgError { msg: "journal consumed field must be boolean" }
+        }
+        .None => false
+    }
+
+    let entries: Vec<JournalEntry> = []
+    match tree.nodes[arr_i] {
+        .Array { start, len } => {
+            for i in 0u64..len {
+                let ei = tree.items[start + i]
+                let (.Some(rp_i), .Some(md_i), .Some(bh_i), .Some(sz_i)) = (
+                    obj_field(tree, ei, "rel_path"),
+                    obj_field(tree, ei, "mode"),
+                    obj_field(tree, ei, "blake3"),
+                    obj_field(tree, ei, "size"),
+                ) else {
+                    fail transfusion.util.MsgError { msg: "journal entry ${i} missing required field" }
+                }
+                let (.Some(rp), .Some(md), .Some(bh), .Some(sz)) = (
+                    node_str(tree, rp_i),
+                    node_u64(tree, md_i),
+                    node_str(tree, bh_i),
+                    node_u64(tree, sz_i),
+                ) else {
+                    fail transfusion.util.MsgError { msg: "journal entry ${i} has invalid field type" }
+                }
+                if !is_valid_hex64(bh) {
+                    fail transfusion.util.MsgError { msg: "journal entry ${i} has invalid blake3 digest" }
+                }
+                entries.push(JournalEntry { rel_path: rp, mode: md.to_u32() & 4095u32, blake3: bh, size: sz })
+            }
+        }
+        _ => fail transfusion.util.MsgError { msg: "journal entries field must be array" }
+    }
+
+    let post_files: Vec<PostFile> = []
+    if (obj_field(tree, tree.root, "post_files")) is .Some(pf_i) {
+        match tree.nodes[pf_i] {
+            .Array { start, len } => {
+                for i in 0u64..len {
+                    let pi = tree.items[start + i]
+                    let (.Some(rp_i), .Some(bh_i), .Some(cr_i)) = (
+                        obj_field(tree, pi, "rel_path"),
+                        obj_field(tree, pi, "blake3"),
+                        obj_field(tree, pi, "created"),
+                    ) else {
+                        fail transfusion.util.MsgError { msg: "journal post_file ${i} missing field" }
+                    }
+                    let (.Some(rp), .Some(bh), .Some(cr)) = (
+                        node_str(tree, rp_i),
+                        node_str(tree, bh_i),
+                        node_bool(tree, cr_i),
+                    ) else {
+                        fail transfusion.util.MsgError { msg: "journal post_file ${i} invalid field type" }
+                    }
+                    if !is_valid_hex64(bh) {
+                        fail transfusion.util.MsgError { msg: "journal post_file ${i} invalid digest" }
+                    }
+                    let del_flag = if (obj_field(tree, pi, "deleted")) is .Some(di) { node_bool(tree, di) ?? false } else { false }
+                    post_files.push(PostFile { rel_path: rp, blake3: bh, created: cr, deleted: del_flag })
+                }
+            }
+            _ => fail transfusion.util.MsgError { msg: "journal post_files must be array" }
+        }
+    }
+
+    let member_dirs: Vec<str> = []
+    if (obj_field(tree, tree.root, "member_dirs")) is .Some(md_i) {
+        match tree.nodes[md_i] {
+            .Array { start, len } => {
+                for i in 0u64..len {
+                    let mi = tree.items[start + i]
+                    let .Some(ms) = node_str(tree, mi) else {
+                        fail transfusion.util.MsgError { msg: "journal member_dirs entry ${i} must be string" }
+                    }
+                    member_dirs.push(ms)
+                }
+            }
+            _ => fail transfusion.util.MsgError { msg: "journal member_dirs must be array" }
+        }
+    }
+
+    LoadedJournal { tx_id: tx_id_s, prior_tx_id: prior_tx_id_s, repo: repo_s, from: from_s, to: to_s, committed, consumed, member_dirs, entries, post_files }
+}
+
+priv fn resolve_journal_member_dirs(repo_canon: str, rel_dirs: [str]) -> Vec<str> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let out: Vec<str> = []
+    for rel in rel_dirs {
+        validate_dir_confined(repo_canon, rel)?
+        out.push(std.path.join(repo_canon, rel))
+    }
+    out
+}
+
+/// Computes the transaction write-set (modified/created/deleted files) in `tx.pending`,
+/// marks it committed, and atomically swaps `tx.pending -> tx` so any prior committed undo
+/// journal is preserved until commit succeeds. Returns the committed `tx/tx.json` path.
+pub fn commit_snapshot(repo_canon: str) -> str needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    let rdir = journal_root_for(repo_canon)?
+    let tx_pending = std.path.join(rdir, "tx.pending")
+    let tx_cur = std.path.join(rdir, "tx")
+    let using_pending = transfusion.util.path_exists(tx_pending)
+    let work_dir = if using_pending { tx_pending.clone() } else { tx_cur.clone() }
+    let tx_path = std.path.join(work_dir, "tx.json")
+    let j = load_journal(tx_path)?
+    if j.repo != repo_canon {
+        fail transfusion.util.MsgError { msg: "journal repo mismatch during commit" }
+    }
+    let pre_map: Map<str, str> = Map.new()
+    for e in j.entries {
+        pre_map.insert(e.rel_path.clone(), e.blake3.clone())
+    }
+    let extra_dirs = resolve_journal_member_dirs(repo_canon, j.member_dirs.view_of())?
+    let current_files: Vec<str> = []
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files_with_extra_dirs(repo_canon, extra_dirs.view_of(), mut current_files)
+    if (wr) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to walk repo during journal commit: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let post_files: Vec<PostFile> = []
+    let seen_post: Set<str> = Set.new()
+    for full in current_files {
+        if !is_tracked_file(full) { continue }
+        if !transfusion.util.is_regular_nofollow(full) { continue }
+        let rel = to_rel_path(repo_canon, full)?
+        let _ = seen_post.insert(rel.clone())
+        let bytes = try { transfusion.util.read_regular_bytes_nofollow(full)? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to hash ${rel}: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let digest = hash_bytes_hex(bytes.view_of())
+        match pre_map.get_view(rel) {
+            .Some(pre_h) => {
+                if pre_h.to_owned() != digest {
+                    post_files.push(PostFile { rel_path: rel, blake3: digest, created: false, deleted: false })
+                }
+            }
+            .None => {
+                post_files.push(PostFile { rel_path: rel, blake3: digest, created: true, deleted: false })
+            }
+        }
+    }
+    // Track pre-existing files deleted during the upgrade; reject replacement by dir/symlink/non-regular.
+    for e in j.entries {
+        if !seen_post.contains(e.rel_path) {
+            let abs = std.path.join(repo_canon, e.rel_path)
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(abs)
+            match st_res {
+                Result.Ok(_) => {
+                    fail transfusion.util.MsgError { msg: "pre-existing file replaced with non-regular entry during upgrade: ${e.rel_path}" }
+                }
+                Result.Err(se) => {
+                    if se.kind != .NotFound {
+                        fail transfusion.util.MsgError { msg: "failed to stat ${e.rel_path} during commit: ${transfusion.util.fmt_io_err(se)}" }
+                    }
+                    post_files.push(PostFile { rel_path: e.rel_path.clone(), blake3: e.blake3.clone(), created: false, deleted: true })
+                }
+            }
+        }
+    }
+    j.committed = true
+    j.consumed = false
+    j.post_files = post_files
+    let staged_id = j.tx_id.clone()
+    let payload = "${encode_journal(j)}\n"
+    let tw: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(tx_path, std.bytes.of_str(payload).view_of(), .Some(384u32))
+    if (tw) is Result.Err(e) {
+        // write_atomic_mode can fail in sync_dir after rename already landed committed=true on disk.
+        j.committed = false
+        j.post_files = []
+        let rst0: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(tx_path, std.bytes.of_str("${encode_journal(j)}\n").view_of(), .Some(384u32))
+        match rst0 {
+            Result.Ok(()) => fail transfusion.util.MsgError { msg: "failed to commit journal: ${transfusion.util.fmt_io_err(e)}" }
+            Result.Err(re) => fail transfusion.util.MsgError { msg: "failed to commit journal (${transfusion.util.fmt_io_err(e)}) and failed to reset committed flag (${transfusion.util.fmt_io_err(re)})" }
+        }
+    }
+    if using_pending {
+        let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(work_dir))
+        if (sd) is Result.Err(e) {
+            j.committed = false
+            j.post_files = []
+            let rst1: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(tx_path, std.bytes.of_str("${encode_journal(j)}\n").view_of(), .Some(384u32))
+            match rst1 {
+                Result.Ok(()) => fail transfusion.util.MsgError { msg: "failed to sync pending journal before swap: ${transfusion.util.fmt_io_err(e)}" }
+                Result.Err(re) => fail transfusion.util.MsgError { msg: "failed to sync pending journal (${transfusion.util.fmt_io_err(e)}) and failed to reset committed flag (${transfusion.util.fmt_io_err(re)})" }
+            }
+        }
+        let sw: Result<(), transfusion.util.MsgError> = try swap_journal_dir(rdir, tx_pending, tx_cur)
+        if (sw) is Result.Err(e) {
+            // Identify which directory currently holds our staged journal by matching `tx_id`
+            // (never reset the prior committed journal by path existence alone!).
+            j.committed = false
+            j.post_files = []
+            let cur_tx_path = std.path.join(tx_cur, "tx.json")
+            let reset_target: Option<str> = match try load_journal(tx_path) {
+                Result.Ok(lj) => {
+                    if lj.tx_id == staged_id { .Some(tx_path.clone()) } else { .None }
+                }
+                Result.Err(_) => .None
+            }
+            if (reset_target) is .None {
+                if (try load_journal(cur_tx_path)) is Result.Ok(cj) {
+                    if cj.tx_id == staged_id {
+                        reset_target = .Some(cur_tx_path)
+                    }
+                }
+            }
+            match reset_target {
+                .Some(rt) => {
+                    let rst2: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(rt, std.bytes.of_str("${encode_journal(j)}\n").view_of(), .Some(384u32))
+                    match rst2 {
+                        Result.Ok(()) => fail e
+                        Result.Err(re) => fail transfusion.util.MsgError { msg: "${e.msg}; also failed to clear committed flag on ${rt}: ${transfusion.util.fmt_io_err(re)}" }
+                    }
+                }
+                .None => fail transfusion.util.MsgError { msg: "${e.msg}; could not locate staged journal tx_id=${staged_id} to clear committed flag" }
+            }
+        }
+    }
+    std.path.join(tx_cur, "tx.json")
+}
+
+priv fn find_entry(entries: [JournalEntry], rel: str) -> Option<JournalEntry> {
+    for e in entries {
+        if e.rel_path == rel { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Validates ALL entries, ancestor paths (no symlinks), and ALL blobs BEFORE any mutation.
+priv fn preflight_validate_entries(
+    repo_canon: str,
+    blobs_dir: str,
+    entries: [JournalEntry],
+) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let loaded_blobs: Vec<Vec<u8>> = []
+    for entry in entries {
+        validate_rel_confined(repo_canon, entry.rel_path)?
+        let blob_path = std.path.join(blobs_dir, entry.blake3)
+        let bytes = try { transfusion.util.read_regular_bytes_nofollow(blob_path)? } catch {
+            e => fail transfusion.util.MsgError { msg: "missing blob for ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if hash_bytes_hex(bytes.view_of()) != entry.blake3 {
+            fail transfusion.util.MsgError { msg: "corrupt journal blob for ${entry.rel_path}" }
+        }
+        loaded_blobs.push(bytes)
+    }
+    loaded_blobs
+}
+
+/// Crash-safe rollback used during a failed `up` transaction, matching `expected_tx_id` strictly
+/// (zero fallback on empty ID): locates whichever of `tx.pending` or `tx` holds `tx_id == expected_tx_id`,
+/// restores ONLY that staged journal, and cleans up ONLY that directory (if a failed reverse swap
+/// left the staged journal at `tx`, removes `tx` and renames `tx.pending -> tx` back).
+pub fn restore_snapshot_for_tx(repo_canon: str, expected_tx_id: str) -> RestoreResult needs { std.sys.Env, std.sys.Fs } {
+    if expected_tx_id.is_empty() {
+        return RestoreResult {
+            journal_path: "",
+            restored: 0,
+            removed: 0,
+            errors: ["refusing rollback without non-empty expected_tx_id"],
+        }
+    }
+    let rdir_res: Result<str, transfusion.util.MsgError> = try journal_root_for(repo_canon)
+    let Result.Ok(rdir) = rdir_res else {
+        let msg = match rdir_res { Result.Err(e) => e.msg, _ => "journal root error" }
+        return RestoreResult { journal_path: "", restored: 0, removed: 0, errors: [msg] }
+    }
+    let tx_pending = std.path.join(rdir, "tx.pending")
+    let tx_cur = std.path.join(rdir, "tx")
+    let pend_matches = match try load_journal(std.path.join(tx_pending, "tx.json")) {
+        Result.Ok(pj) => pj.tx_id == expected_tx_id
+        Result.Err(_) => false
+    }
+    let (jdir, using_pending, restore_prior_from_pending) = if pend_matches {
+        (tx_pending.clone(), true, false)
+    } else {
+        let cur_matches = match try load_journal(std.path.join(tx_cur, "tx.json")) {
+            Result.Ok(cj) => cj.tx_id == expected_tx_id
+            Result.Err(_) => false
+        }
+        if cur_matches {
+            (tx_cur.clone(), false, true)
+        } else {
+            return RestoreResult {
+                journal_path: "",
+                restored: 0,
+                removed: 0,
+                errors: ["could not locate staged journal tx_id=${expected_tx_id} for rollback"],
+            }
+        }
+    }
+    let tx_path = std.path.join(jdir, "tx.json")
+    let blobs_dir = std.path.join(jdir, "blobs")
+    let j_res: Result<LoadedJournal, transfusion.util.MsgError> = try load_journal(tx_path)
+    let Result.Ok(j) = j_res else {
+        let msg = match j_res { Result.Err(e) => e.msg, _ => "failed to load journal" }
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: [msg] }
+    }
+    if j.repo != repo_canon {
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["journal repo mismatch"] }
+    }
+    let blobs_res: Result<Vec<Vec<u8>>, transfusion.util.MsgError> = try preflight_validate_entries(repo_canon, blobs_dir, j.entries.view_of())
+    let Result.Ok(blobs) = blobs_res else {
+        let msg = match blobs_res { Result.Err(e) => e.msg, _ => "journal validation failed" }
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: [msg] }
+    }
+
+    let errors: Vec<str> = []
+    let restored: u64 = 0
+    let removed: u64 = 0
+    let known: Set<str> = Set.new()
+
+    for i in 0u64..j.entries.len() {
+        let entry = j.entries[i]
+        let bytes = blobs[i]
+        let _ = known.insert(entry.rel_path.clone())
+        let target = std.path.join(repo_canon, entry.rel_path)
+        let parent = transfusion.util.path_parent_or_dot(target)
+        let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        if (mk_res) is Result.Err(e) {
+            errors.push("failed to ensure dir for ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+            continue
+        }
+        let wr_res: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(target, bytes.view_of(), .Some(entry.mode))
+        if (wr_res) is Result.Err(e) {
+            errors.push("failed to restore ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+            continue
+        }
+        let chk: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(target)
+        match chk {
+            Result.Ok(rb) => {
+                if hash_bytes_hex(rb.view_of()) != entry.blake3 {
+                    errors.push("digest mismatch after restoring ${entry.rel_path}")
+                } else {
+                    restored += 1
+                }
+            }
+            Result.Err(e) => errors.push("failed to verify restored ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+
+    let extra_dirs_res: Result<Vec<str>, transfusion.util.MsgError> = try resolve_journal_member_dirs(repo_canon, j.member_dirs.view_of())
+    let extra_dirs: Vec<str> = match extra_dirs_res {
+        Result.Ok(ed) => ed
+        Result.Err(e) => {
+            errors.push("member dir confinement failed during rollback: ${e.msg}")
+            []
+        }
+    }
+    let current_files: Vec<str> = []
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files_with_extra_dirs(repo_canon, extra_dirs.view_of(), mut current_files)
+    match wr {
+        Result.Ok(_) => {
+            for full in current_files {
+                if !is_tracked_file(full) { continue }
+                let rel_res: Result<str, transfusion.util.MsgError> = try to_rel_path(repo_canon, full)
+                let Result.Ok(rel) = rel_res else { continue }
+                if known.contains(rel) { continue }
+                let conf: Result<(), transfusion.util.MsgError> = try validate_rel_confined(repo_canon, rel)
+                if (conf) is Result.Err(e) {
+                    errors.push("refused to remove ${rel}: ${e.msg}")
+                    continue
+                }
+                let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(full)
+                match rm {
+                    Result.Ok(_) => removed += 1
+                    Result.Err(e) => errors.push("failed to remove ${rel}: ${transfusion.util.fmt_io_err(e)}")
+                }
+            }
+        }
+        Result.Err(e) => errors.push("failed to scan repo during rollback: ${transfusion.util.fmt_io_err(e)}")
+    }
+    if errors.len() == 0 {
+        if using_pending {
+            let rm_p: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(tx_pending)
+            if (rm_p) is Result.Err(e) {
+                errors.push("failed to remove rolled-back pending journal: ${transfusion.util.fmt_io_err(e)}")
+            }
+        } else if restore_prior_from_pending {
+            // Staged journal landed at `tx` after a failed reverse swap: remove it and restore prior `tx.pending -> tx`.
+            let rm_c: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(tx_cur)
+            if (rm_c) is Result.Err(e) {
+                errors.push("failed to remove rolled-back staged journal at tx: ${transfusion.util.fmt_io_err(e)}")
+            } else if transfusion.util.path_exists(tx_pending) {
+                let rn_p: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_pending, tx_cur)
+                if (rn_p) is Result.Err(e) {
+                    errors.push("failed to restore prior committed journal tx.pending -> tx: ${transfusion.util.fmt_io_err(e)}")
+                } else {
+                    let sd_p: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(rdir))
+                    if (sd_p) is Result.Err(e) {
+                        errors.push("failed to sync journal root after restoring prior tx: ${transfusion.util.fmt_io_err(e)}")
+                    }
+                }
+            }
+        }
+    }
+    RestoreResult { journal_path: tx_path, restored, removed, errors }
+}
+
+/// Safe post-commit `undo`: refuses consumed journals, refuses post-upgrade user edits,
+/// restores deleted pre-tx files, allows idempotent retries after partial undo,
+/// never deletes unrelated new files, and marks the journal consumed once complete.
+pub fn undo_snapshot(repo_canon: str) -> RestoreResult needs { std.sys.Env, std.sys.Fs } {
+    let rdir_res: Result<str, transfusion.util.MsgError> = try journal_root_for(repo_canon)
+    let Result.Ok(rdir) = rdir_res else {
+        let msg = match rdir_res { Result.Err(e) => e.msg, _ => "journal root error" }
+        return RestoreResult { journal_path: "", restored: 0, removed: 0, errors: [msg] }
+    }
+    let tx_pending = std.path.join(rdir, "tx.pending")
+    let tx_cur = std.path.join(rdir, "tx")
+    // Resolve committed successor lineage (`tx.pending.prior_tx_id == tx.tx_id`) BEFORE
+    // `recover_interrupted_swap` so an older `tx.prev` can never overwrite `tx` and break promotion!
+    if transfusion.util.path_exists(tx_pending) && transfusion.util.path_exists(tx_cur) {
+        let pend_json = std.path.join(tx_pending, "tx.json")
+        if (try load_journal(pend_json)) is Result.Ok(pj) {
+            if pj.committed && !pj.prior_tx_id.is_empty() {
+                if (try load_journal(std.path.join(tx_cur, "tx.json"))) is Result.Ok(cj) {
+                    if cj.committed && !cj.tx_id.is_empty() && pj.prior_tx_id == cj.tx_id {
+                        if !journal_committed_and_intact(tx_pending) {
+                            return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["newer committed tx.pending has missing or corrupt blobs; preserving tx"] }
+                        }
+                        let sw_res: Result<(), transfusion.util.MsgError> = try swap_journal_dir(rdir, tx_pending, tx_cur)
+                        if (sw_res) is Result.Err(e) {
+                            return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["failed to promote newer committed tx.pending -> tx: ${e.msg}"] }
+                        }
+                        cleanup_dir_quiet(std.path.join(rdir, "tx.prev"))
+                    }
+                }
+            }
+        }
+    }
+    if (try recover_interrupted_swap(rdir)) is Result.Err(e) {
+        return RestoreResult { journal_path: "", restored: 0, removed: 0, errors: [e.msg] }
+    }
+    // Formally decidable 2-journal crash recovery via `prior_tx_id` lineage + blob integrity:
+    // 1. `tx.pending` with `committed == false`: recover interrupted pending tx via `restore_snapshot_for_tx`.
+    // 2. `tx.pending` with `committed == true` AND NO `tx`: sole recovery snapshot (crash before rename) ->
+    //    verify blobs intact, promote `tx.pending -> tx`, and proceed with conflict-checked undo.
+    // 3. BOTH `tx.pending` (`committed == true`) AND `tx` (`committed == true`):
+    //    - If `tx.prior_tx_id == tx.pending.tx_id`: `tx` is provably newer -> verify `tx` blobs intact,
+    //      then delete stale `tx.pending` and undo `tx`.
+    //    - If `tx.pending.prior_tx_id == tx.tx_id`: `tx.pending` is provably newer (crash before swap) ->
+    //      verify `tx.pending` blobs intact, promote `tx.pending -> tx`, and undo newer `tx`.
+    //    - Otherwise (unrelated/corrupt lineage): fail closed WITHOUT deleting either journal!
+    if transfusion.util.path_exists(tx_pending) {
+        let pend_json = std.path.join(tx_pending, "tx.json")
+        match try load_journal(pend_json) {
+            Result.Ok(pj) => {
+                if !pj.committed {
+                    if pj.tx_id.is_empty() {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["uncommitted tx.pending missing tx_id"] }
+                    }
+                    return restore_snapshot_for_tx(repo_canon, pj.tx_id)
+                }
+                if !transfusion.util.path_exists(tx_cur) {
+                    if !journal_committed_and_intact(tx_pending) {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["sole committed tx.pending has missing or corrupt blobs"] }
+                    }
+                    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tx_pending, tx_cur)
+                    if (rn) is Result.Err(e) {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["failed to promote sole committed tx.pending -> tx: ${transfusion.util.fmt_io_err(e)}"] }
+                    }
+                    let sd: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(rdir))
+                    if (sd) is Result.Err(e) {
+                        return RestoreResult { journal_path: std.path.join(tx_cur, "tx.json"), restored: 0, removed: 0, errors: ["failed to sync journal root after promoting tx.pending: ${transfusion.util.fmt_io_err(e)}"] }
+                    }
+                } else {
+                    let cur_res: Result<LoadedJournal, transfusion.util.MsgError> = try load_journal(std.path.join(tx_cur, "tx.json"))
+                    let Result.Ok(cj) = cur_res else {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["refusing to discard committed tx.pending while tx is unreadable"] }
+                    }
+                    if !cj.committed {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["refusing to discard committed tx.pending while tx is uncommitted"] }
+                    }
+                    if !pj.tx_id.is_empty() && cj.prior_tx_id == pj.tx_id {
+                        if !journal_committed_and_intact(tx_cur) {
+                            return RestoreResult { journal_path: std.path.join(tx_cur, "tx.json"), restored: 0, removed: 0, errors: ["newer tx journal has missing or corrupt blobs; preserving tx.pending"] }
+                        }
+                        cleanup_dir_quiet(tx_pending)
+                    } else if !cj.tx_id.is_empty() && pj.prior_tx_id == cj.tx_id {
+                        if !journal_committed_and_intact(tx_pending) {
+                            return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["newer committed tx.pending has missing or corrupt blobs; preserving tx"] }
+                        }
+                        let sw_res: Result<(), transfusion.util.MsgError> = try swap_journal_dir(rdir, tx_pending, tx_cur)
+                        if (sw_res) is Result.Err(e) {
+                            return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["failed to promote newer committed tx.pending -> tx: ${e.msg}"] }
+                        }
+                    } else {
+                        return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["ambiguous 2-journal state: neither tx nor tx.pending is the successor of the other"] }
+                    }
+                }
+            }
+            Result.Err(pe) => {
+                return RestoreResult { journal_path: pend_json, restored: 0, removed: 0, errors: ["corrupt pending journal tx.pending: ${pe.msg}"] }
+            }
+        }
+    }
+    let jdir = tx_cur
+    let tx_path = std.path.join(jdir, "tx.json")
+    let blobs_dir = std.path.join(jdir, "blobs")
+    let j_res: Result<LoadedJournal, transfusion.util.MsgError> = try load_journal(tx_path)
+    let Result.Ok(j) = j_res else {
+        let msg = match j_res { Result.Err(e) => e.msg, _ => "failed to load journal" }
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: [msg] }
+    }
+    if j.repo != repo_canon {
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["journal repo mismatch"] }
+    }
+    if j.consumed {
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["journal already consumed"] }
+    }
+    if !j.committed {
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["journal is uncommitted; refusing blind undo"] }
+    }
+
+    // Validate ALL paths and post-upgrade digests BEFORE touching any file.
+    let to_restore: Vec<JournalEntry> = []
+    let to_remove: Vec<str> = []
+    for pf in j.post_files {
+        let conf: Result<(), transfusion.util.MsgError> = try validate_rel_confined(repo_canon, pf.rel_path)
+        if (conf) is Result.Err(e) {
+            return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: ${e.msg}"] }
+        }
+        let target = std.path.join(repo_canon, pf.rel_path)
+        if pf.deleted {
+            let .Some(ent) = find_entry(j.entries.view_of(), pf.rel_path) else {
+                return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["missing pre-tx entry for deleted ${pf.rel_path}"] }
+            }
+            if !transfusion.util.path_exists(target) {
+                to_restore.push(ent)
+            } else {
+                // Idempotent retry: accept if already restored to exact pre-tx digest.
+                let cur_res: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(target)
+                let Result.Ok(cb) = cur_res else {
+                    return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: deleted ${pf.rel_path} replaced with non-regular file"] }
+                }
+                if hash_bytes_hex(cb.view_of()) != ent.blake3 {
+                    return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: deleted ${pf.rel_path} recreated after upgrade"] }
+                }
+            }
+        } else if pf.created {
+            if transfusion.util.path_exists(target) {
+                let cur_res: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(target)
+                let Result.Ok(cur_bytes) = cur_res else {
+                    return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: ${pf.rel_path} replaced with non-regular file"] }
+                }
+                if hash_bytes_hex(cur_bytes.view_of()) != pf.blake3 {
+                    return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: ${pf.rel_path} was edited after upgrade"] }
+                }
+                to_remove.push(pf.rel_path.clone())
+            }
+        } else {
+            let .Some(ent) = find_entry(j.entries.view_of(), pf.rel_path) else {
+                return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["missing pre-tx entry for ${pf.rel_path}"] }
+            }
+            let cur_res: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(target)
+            let Result.Ok(cur_bytes) = cur_res else {
+                return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: ${pf.rel_path} was modified or removed after upgrade"] }
+            }
+            let cur_h = hash_bytes_hex(cur_bytes.view_of())
+            if cur_h == ent.blake3 {
+                // Already restored by an interrupted prior undo attempt.
+                continue
+            }
+            if cur_h != pf.blake3 {
+                return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: ["conflict: ${pf.rel_path} was edited after upgrade"] }
+            }
+            to_restore.push(ent)
+        }
+    }
+
+    let blobs_res: Result<Vec<Vec<u8>>, transfusion.util.MsgError> = try preflight_validate_entries(repo_canon, blobs_dir, to_restore.view_of())
+    let Result.Ok(blobs) = blobs_res else {
+        let msg = match blobs_res { Result.Err(e) => e.msg, _ => "journal blob verification failed" }
+        return RestoreResult { journal_path: tx_path, restored: 0, removed: 0, errors: [msg] }
+    }
+
+    let errors: Vec<str> = []
+    let restored: u64 = 0
+    let removed: u64 = 0
+
+    for i in 0u64..to_restore.len() {
+        let entry = to_restore[i]
+        let bytes = blobs[i]
+        let target = std.path.join(repo_canon, entry.rel_path)
+        let parent = transfusion.util.path_parent_or_dot(target)
+        let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        if (mk_res) is Result.Err(e) {
+            errors.push("failed to ensure dir for ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+            continue
+        }
+        // Re-verify confinement after mkdir before writing.
+        if (try validate_rel_confined(repo_canon, entry.rel_path)) is Result.Err(ce) {
+            errors.push("post-mkdir confinement failed for ${entry.rel_path}: ${ce.msg}")
+            continue
+        }
+        let wr_res: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(target, bytes.view_of(), .Some(entry.mode))
+        if (wr_res) is Result.Err(e) {
+            errors.push("failed to restore ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+            continue
+        }
+        let chk: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(target)
+        match chk {
+            Result.Ok(rb) => {
+                if hash_bytes_hex(rb.view_of()) != entry.blake3 {
+                    errors.push("digest mismatch after restoring ${entry.rel_path}")
+                } else {
+                    restored += 1
+                }
+            }
+            Result.Err(e) => errors.push("failed to verify ${entry.rel_path}: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+
+    for rel in to_remove {
+        let full = std.path.join(repo_canon, rel)
+        let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(full)
+        match rm {
+            Result.Ok(_) => removed += 1
+            Result.Err(e) => errors.push("failed to remove ${rel}: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+
+    if errors.len() == 0 {
+        j.consumed = true
+        let payload = "${encode_journal(j)}\n"
+        let tw: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(tx_path, std.bytes.of_str(payload).view_of(), .Some(384u32))
+        if (tw) is Result.Err(e) {
+            errors.push("failed to mark journal consumed: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+
+    RestoreResult { journal_path: tx_path, restored, removed, errors }
+}

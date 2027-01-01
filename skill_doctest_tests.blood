@@ -1,0 +1,29 @@
+namespace transfusion.skill_doctest
+
+test "doctest_extracts_backtick_tilde_skip_and_unterminated" {
+    let md = "# Guide\n```blood\npub fn ok() -> u64 { 1 }\n```\n<!-- doctest: skip -->\n~~~blood\npub fn skipped() {}\n~~~\n```blood\npub fn broken() {\n"
+    let blocks = extract_blood_blocks("doc.md", md)
+    assert blocks.len() == 3
+    assert !blocks[0].skip_annotated
+    assert !blocks[0].unterminated
+    assert blocks[1].skip_annotated
+    assert !blocks[1].unterminated
+    assert blocks[2].unterminated
+}
+
+test "doctest_classifies_manifest_checkable_and_fragment" {
+    let m = ExtractedBlock { file: "d.md", start_line: 1, end_line: 3, code: "Package { name: \"demo\" }", skip_annotated: false, unterminated: false }
+    assert classify_block(m) == "manifest"
+
+    let c = ExtractedBlock { file: "d.md", start_line: 1, end_line: 3, code: "pub fn add(a: u64, b: u64) -> u64 { a + b }", skip_annotated: false, unterminated: false }
+    assert classify_block(c) == "checkable"
+
+    let f = ExtractedBlock { file: "d.md", start_line: 1, end_line: 3, code: "let x = 1\nx + 2", skip_annotated: false, unterminated: false }
+    assert classify_block(f) == "fragment"
+
+    let sk = ExtractedBlock { file: "d.md", start_line: 1, end_line: 3, code: "pub fn x() {}", skip_annotated: true, unterminated: false }
+    assert classify_block(sk) == "fragment"
+
+    let comment_brace = ExtractedBlock { file: "d.md", start_line: 1, end_line: 4, code: "// { not a brace\nlet bare = \"}\"", skip_annotated: false, unterminated: false }
+    assert classify_block(comment_brace) == "fragment"
+}

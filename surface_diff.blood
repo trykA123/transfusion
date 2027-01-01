@@ -1,0 +1,310 @@
+namespace transfusion.surface_diff
+
+
+pub struct SigChange {
+    pub symbol: str,
+    pub kind: str,
+    pub old_sig: str,
+    pub new_sig: str,
+}
+
+pub struct SurfaceDiffReport {
+    pub old_path: str,
+    pub new_path: str,
+    pub removed: Vec<transfusion.surface_hints.SigEntry>,
+    pub added: Vec<transfusion.surface_hints.SigEntry>,
+    pub changed: Vec<SigChange>,
+    pub unchanged_count: u64,
+    pub unparsed_lines: Vec<str>,
+    pub polyfill_retirement_hints: Vec<transfusion.surface_hints.PolyfillHint>,
+}
+
+priv fn strip_modifier(s: view str) -> Option<view str> {
+    if s.starts_with("pub ") {
+        .Some(s[4..s.len()])
+    } else if s.starts_with("priv ") {
+        .Some(s[5..s.len()])
+    } else if s.starts_with("linear ") {
+        .Some(s[7..s.len()])
+    } else if s.starts_with("shareable ") {
+        .Some(s[10..s.len()])
+    } else if s.starts_with("extern ") {
+        .Some(s[7..s.len()])
+    } else {
+        .None
+    }
+}
+
+priv fn match_kind(s: view str, kw: str) -> Option<(str, str)> {
+    let kl = kw.len()
+    if s.len() <= kl || !s.starts_with(kw) {
+        return .None
+    }
+    let first = s.byte(kl)
+    if first == 32 || first == 60 {
+        let rest: view str = s[kl..s.len()]
+        .Some((kw.clone(), rest.trim_start_view().to_owned()))
+    } else {
+        .None
+    }
+}
+
+priv fn split_kind(s: view str) -> Option<(str, str)> {
+    let kws = ["fn", "struct", "enum", "trait", "service", "type", "const", "layer", "bundle", "impl"]
+    for kw in kws {
+        if (match_kind(s, kw)) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+priv fn extract_qualified_name(body: str) -> str {
+    let n = body.len()
+    let end = n
+    for i in 0u64..n {
+        let b = body.byte(i)
+        if b == 60 || b == 40 || b == 58 || b == 123 || b == 61 || b == 44 || transfusion.util.is_ascii_ws(b) {
+            end = i
+            break
+        }
+    }
+    let name: view str = body[0..end]
+    name.to_owned()
+}
+
+/// Parses a single `std.sig` / `pkg.sig` line into a `SigEntry`.
+pub fn parse_sig_line(raw_line: str) -> Option<transfusion.surface_hints.SigEntry> {
+    let line = transfusion.util.normalize_ws(raw_line)
+    if line.is_empty() || line.starts_with("#") {
+        return .None
+    }
+    let rest: view str = line[0..line.len()]
+    while (strip_modifier(rest)) is .Some(next) {
+        rest = next
+    }
+    let .Some((kind, body)) = split_kind(rest) else {
+        return .None
+    }
+    let symbol = if kind == "impl" {
+        let stop = rest.len()
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == 123 {
+                stop = i
+                break
+            }
+        }
+        let head: view str = rest[0..stop]
+        head.trim_view().to_owned()
+    } else {
+        extract_qualified_name(body)
+    }
+    if symbol.is_empty() {
+        return .None
+    }
+    .Some(transfusion.surface_hints.SigEntry { symbol, kind, sig: line })
+}
+
+priv fn sig_bucket_key(kind: str, symbol: str) -> str {
+    "${kind}\n${symbol}"
+}
+
+priv fn split_bucket_key(k: str) -> (str, str) {
+    if (transfusion.util.find_opt(k, "\n")) is .Some(pos) {
+        let a: view str = k[0..pos]
+        let b: view str = k[pos + 1..k.len()]
+        (a.to_owned(), b.to_owned())
+    } else {
+        (k.clone(), "")
+    }
+}
+
+/// Parses an entire signature file preserving overloaded signatures per `(kind, symbol)`.
+pub fn parse_sig_text(text: str) -> (Map<str, Vec<str>>, Vec<str>) {
+    let map: Map<str, Vec<str>> = Map.new()
+    let unparsed: Vec<str> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if (parse_sig_line(line)) is .Some(entry) {
+            let key = sig_bucket_key(entry.kind, entry.symbol)
+            let bi = map.ensure(key.clone(), [])
+            map.with_value_mut(bi, { bucket =>
+                if !bucket.contains(entry.sig) {
+                    bucket.push(entry.sig.clone())
+                }
+            })
+        } else {
+            unparsed.push("${i + 1}: ${trimmed}")
+        }
+    }
+    (map, unparsed)
+}
+
+/// Computes the deterministic diff between two signature files.
+pub fn run_surface_diff(
+    old_path: str,
+    new_path: str,
+    polyfills_file: Option<str>,
+    scan_dir: Option<str>,
+) -> SurfaceDiffReport needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let old_text = try { std.sys.Fs.read_text(old_path)? } catch {
+        std.sys.IoError { kind, path } => fail transfusion.util.MsgError { msg: "failed to read old sig ${old_path}: ${transfusion.util.fmt_io_err(std.sys.IoError { kind, path })}" }
+        Malformed { at } => fail transfusion.util.MsgError { msg: "failed to read old sig ${old_path}: invalid UTF-8 at ${at}" }
+    }
+    let new_text = try { std.sys.Fs.read_text(new_path)? } catch {
+        std.sys.IoError { kind, path } => fail transfusion.util.MsgError { msg: "failed to read new sig ${new_path}: ${transfusion.util.fmt_io_err(std.sys.IoError { kind, path })}" }
+        Malformed { at } => fail transfusion.util.MsgError { msg: "failed to read new sig ${new_path}: invalid UTF-8 at ${at}" }
+    }
+    let sources = transfusion.surface_hints.load_polyfill_sources(polyfills_file, scan_dir)?
+    let (old_map, old_unparsed) = parse_sig_text(old_text)
+    let (new_map, new_unparsed) = parse_sig_text(new_text)
+
+    let unparsed_lines: Vec<str> = []
+    for u in old_unparsed { unparsed_lines.push("${old_path}:${u}") }
+    for u in new_unparsed { unparsed_lines.push("${new_path}:${u}") }
+
+    let key_set: Set<str> = Set.new()
+    for k in old_map.keys_view() { let _ = key_set.insert(k.clone()) }
+    for k in new_map.keys_view() { let _ = key_set.insert(k.clone()) }
+    let keys: Vec<str> = []
+    for k in key_set.items_view() { keys.push(k.clone()) }
+    keys.sort()
+
+    let removed: Vec<transfusion.surface_hints.SigEntry> = []
+    let added: Vec<transfusion.surface_hints.SigEntry> = []
+    let changed: Vec<SigChange> = []
+    let unchanged_count: u64 = 0
+
+    for key in keys {
+        let (kind, symbol) = split_bucket_key(key)
+        let old_opt = old_map.get_view(key)
+        let new_opt = new_map.get_view(key)
+        match (old_opt, new_opt) {
+            (.Some(os), .None) => {
+                for s in os { removed.push(transfusion.surface_hints.SigEntry { symbol: symbol.clone(), kind: kind.clone(), sig: s.clone() }) }
+            }
+            (.None, .Some(ns)) => {
+                for s in ns { added.push(transfusion.surface_hints.SigEntry { symbol: symbol.clone(), kind: kind.clone(), sig: s.clone() }) }
+            }
+            (.Some(os), .Some(ns)) => {
+                let only_old: Vec<str> = []
+                let only_new: Vec<str> = []
+                for s in os {
+                    if ns.contains(s) { unchanged_count += 1 } else { only_old.push(s.clone()) }
+                }
+                for s in ns {
+                    if !os.contains(s) { only_new.push(s.clone()) }
+                }
+                only_old.sort()
+                only_new.sort()
+                if only_old.len() == 1 && only_new.len() == 1 {
+                    changed.push(SigChange { symbol, kind, old_sig: only_old[0].clone(), new_sig: only_new[0].clone() })
+                } else {
+                    for s in only_old { removed.push(transfusion.surface_hints.SigEntry { symbol: symbol.clone(), kind: kind.clone(), sig: s.clone() }) }
+                    for s in only_new { added.push(transfusion.surface_hints.SigEntry { symbol: symbol.clone(), kind: kind.clone(), sig: s.clone() }) }
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+
+    removed.sort_by_key({ e => "${e.symbol}\0${e.kind}\0${e.sig}" })
+    added.sort_by_key({ e => "${e.symbol}\0${e.kind}\0${e.sig}" })
+    changed.sort_by_key({ c => "${c.symbol}\0${c.kind}\0${c.old_sig}" })
+    let hints = transfusion.surface_hints.compute_hints(added.view_of(), sources.view_of())
+
+    SurfaceDiffReport {
+        old_path: old_path.clone(),
+        new_path: new_path.clone(),
+        removed,
+        added,
+        changed,
+        unchanged_count,
+        unparsed_lines,
+        polyfill_retirement_hints: hints,
+    }
+}
+
+/// Formats a concise human-readable summary of a `SurfaceDiffReport`.
+pub fn format_human(report: SurfaceDiffReport) -> str {
+    let out = "surface-diff: removed=${report.removed.len()} added=${report.added.len()} changed=${report.changed.len()} unchanged=${report.unchanged_count} unparsed=${report.unparsed_lines.len()} polyfill_hints=${report.polyfill_retirement_hints.len()}\n"
+    let r_lim = if report.removed.len() < 10 { report.removed.len() } else { 10 }
+    for i in 0u64..r_lim { out.push("  - ${report.removed[i].kind} ${report.removed[i].symbol}\n") }
+    let c_lim = if report.changed.len() < 10 { report.changed.len() } else { 10 }
+    for i in 0u64..c_lim { out.push("  ~ ${report.changed[i].kind} ${report.changed[i].symbol}\n") }
+    let u_lim = if report.unparsed_lines.len() < 10 { report.unparsed_lines.len() } else { 10 }
+    for i in 0u64..u_lim { out.push("  ! unparsed: ${report.unparsed_lines[i]}\n") }
+    let h_lim = if report.polyfill_retirement_hints.len() < 10 { report.polyfill_retirement_hints.len() } else { 10 }
+    for i in 0u64..h_lim {
+        let h = report.polyfill_retirement_hints[i]
+        out.push("  ? retire hint: ${h.symbol} (${std.text.join(h.matched_terms, ", ")}) via ${h.source}\n")
+    }
+    out
+}
+
+priv fn push_entries_json(mut b: std.bytes.Bytes, xs: [transfusion.surface_hints.SigEntry]) {
+    if xs.len() == 0 { b.push_str("[]"); return }
+    b.push_str("[\n")
+    for i in 0u64..xs.len() {
+        transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+        transfusion.json_emit.key(mut b, 3, "symbol"); transfusion.json_emit.val_str(mut b, xs[i].symbol); transfusion.json_emit.end_field(mut b, true)
+        transfusion.json_emit.key(mut b, 3, "kind"); transfusion.json_emit.val_str(mut b, xs[i].kind); transfusion.json_emit.end_field(mut b, true)
+        transfusion.json_emit.key(mut b, 3, "sig"); transfusion.json_emit.val_str(mut b, xs[i].sig); transfusion.json_emit.end_field(mut b, false)
+        transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < xs.len() { "},\n" } else { "}\n" })
+    }
+    transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+}
+
+/// Encodes a `SurfaceDiffReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: SurfaceDiffReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "old_path"); transfusion.json_emit.val_str(mut b, report.old_path); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_path"); transfusion.json_emit.val_str(mut b, report.new_path); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "removed"); push_entries_json(mut b, report.removed.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "added"); push_entries_json(mut b, report.added.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "changed")
+    if report.changed.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.changed.len() {
+            let c = report.changed[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "symbol"); transfusion.json_emit.val_str(mut b, c.symbol); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "kind"); transfusion.json_emit.val_str(mut b, c.kind); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "old_sig"); transfusion.json_emit.val_str(mut b, c.old_sig); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "new_sig"); transfusion.json_emit.val_str(mut b, c.new_sig); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.changed.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "unchanged_count"); transfusion.json_emit.val_u64(mut b, report.unchanged_count); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "unparsed_lines"); transfusion.json_emit.val_str_array(mut b, 1, report.unparsed_lines.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "polyfill_retirement_hints")
+    if report.polyfill_retirement_hints.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.polyfill_retirement_hints.len() {
+            let h = report.polyfill_retirement_hints[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "symbol"); transfusion.json_emit.val_str(mut b, h.symbol); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "kind"); transfusion.json_emit.val_str(mut b, h.kind); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "sig"); transfusion.json_emit.val_str(mut b, h.sig); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "source"); transfusion.json_emit.val_str(mut b, h.source); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "matched_terms"); transfusion.json_emit.val_str_array(mut b, 3, h.matched_terms.view_of()); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.polyfill_retirement_hints.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

@@ -1,0 +1,1388 @@
+namespace transfusion.manifest_ast
+
+/// Byte span `[lo, hi)` inside a manifest UTF-8 buffer.
+@derive(Copy, Eq)
+pub struct Span {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// String or capability token together with full token span and inner value span.
+pub struct StrSpan {
+    pub value: str,
+    pub span: Span,
+    pub inner: Span,
+}
+
+/// Source descriptor for a `Dep { ... }` node.
+pub enum DepSource {
+    Blood,
+    Path { path: str },
+    Git { url: str, path: Option<str>, rev: Option<StrSpan>, hash: Option<StrSpan> },
+    Member,
+    Unknown,
+}
+
+/// Parsed `Dep { ... }` entry with exact spans for lossless editing.
+pub struct DepNode {
+    pub name: str,
+    pub source: DepSource,
+    pub caps: Option<Vec<StrSpan>>,
+    pub caps_span: Option<Span>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Option<Vec<StrSpan>>,
+    pub node_span: Span,
+}
+
+/// Parsed `Grant { ... }` entry with exact spans.
+pub struct GrantNode {
+    pub source: str,
+    pub source_kind: str = "Raw",
+    pub has_source: bool = true,
+    pub open_brace_hi: u64 = 0,
+    pub git_url: Option<str> = .None,
+    pub git_path: Option<str> = .None,
+    pub git_rev: Option<StrSpan> = .None,
+    pub git_hash: Option<StrSpan> = .None,
+    pub caps: Option<Vec<StrSpan>>,
+    pub caps_span: Option<Span>,
+    pub via: Vec<StrSpan>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Option<Vec<StrSpan>>,
+    pub node_span: Span,
+}
+
+/// Parsed top-level `Package { ... }` or `Workspace { ... }` manifest AST.
+pub struct ManifestAst {
+    pub kind: str,
+    pub name: Option<StrSpan>,
+    pub src_dir: Option<StrSpan> = .None,
+    pub entry: Option<StrSpan>,
+    pub toolchain: Option<StrSpan>,
+    pub toolchain_count: u64,
+    pub duplicate_toolchain: bool,
+    pub members: Vec<StrSpan>,
+    pub deps: Vec<DepNode>,
+    pub test_deps: Vec<DepNode>,
+    pub grants: Vec<GrantNode>,
+    pub root_caps: Option<Vec<StrSpan>>,
+    pub root_test_caps: Option<Vec<StrSpan>>,
+    pub root_span: Span,
+    pub comment_spans: Vec<Span>,
+}
+
+/// Lossless non-overlapping byte replacement patch against a manifest buffer.
+pub struct TextEdit {
+    pub lo: u64,
+    pub hi: u64,
+    pub expected: str,
+    pub replacement: str,
+    pub rule: str,
+}
+
+/// Structured capability or FFI widening detected between two manifest states.
+pub struct CapWidening {
+    pub target: str,
+    pub field: str,
+    pub added: str,
+}
+
+@derive(Copy)
+enum TokKind {
+    Ident,
+    Str,
+    RawStr,
+    MultiStr,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Dot,
+    Eq,
+    Other,
+}
+
+struct Token {
+    kind: TokKind,
+    text: str,
+    span: Span,
+    inner: Span,
+}
+
+struct Lexed {
+    tokens: Vec<Token>,
+    comments: Vec<Span>,
+}
+
+/// Scans a double-quoted string literal starting at `start` (`"`).
+priv fn lex_quoted_str(src: str, start: u64) -> (str, u64, u64) fails { transfusion.util.MsgError } {
+    let n = src.len()
+    let i = start + 1
+    let val = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 92 {
+            if i + 1 >= n {
+                fail transfusion.util.MsgError { msg: "unterminated escape in string at byte ${i}" }
+            }
+            let esc = src.byte(i + 1)
+            if esc == 110 { val.push_byte(10) }
+            else if esc == 114 { val.push_byte(13) }
+            else if esc == 116 { val.push_byte(9) }
+            else if esc == 92 { val.push_byte(92) }
+            else if esc == 34 { val.push_byte(34) }
+            else {
+                val.push_byte(92)
+                val.push_byte(esc)
+            }
+            i += 2
+        } else if b == 34 {
+            return (std.bytes.Bytes.into_str_lossy(move val), i, i + 1)
+        } else {
+            val.push_byte(b)
+            i += 1
+        }
+    }
+    fail transfusion.util.MsgError { msg: "unterminated string literal at byte ${start}" }
+}
+
+/// Scans a triple-quoted multiline string literal starting at `start` (`"""`).
+priv fn lex_multiline_str(src: str, start: u64) -> (str, u64, u64) fails { transfusion.util.MsgError } {
+    let n = src.len()
+    let i = start + 3
+    let inner_lo = i
+    while i + 2 < n {
+        let b = src.byte(i)
+        if b == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 34 && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+            let v: view str = src[inner_lo..i]
+            return (v.to_owned(), i, i + 3)
+        }
+        i += 1
+    }
+    fail transfusion.util.MsgError { msg: "unterminated multiline string at byte ${start}" }
+}
+
+/// Scans a raw string literal `r"..."` or `r#"..."#` starting at `start` (`r`).
+priv fn lex_raw_str(src: str, start: u64) -> Option<(str, Span, Span)> fails { transfusion.util.MsgError } {
+    let n = src.len()
+    let j = start + 1
+    let hashes: u64 = 0
+    while j < n && src.byte(j) == 35 {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || src.byte(j) != 34 {
+        return .None
+    }
+    let inner_lo = j + 1
+    let i = inner_lo
+    while i < n {
+        if src.byte(i) == 34 {
+            let ok = true
+            if i + 1 + hashes > n {
+                fail transfusion.util.MsgError { msg: "unterminated raw string at byte ${start}" }
+            }
+            for h in 0u64..hashes {
+                if src.byte(i + 1 + h) != 35 {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                let v: view str = src[inner_lo..i]
+                let end = i + 1 + hashes
+                return .Some((v.to_owned(), Span { lo: start, hi: end }, Span { lo: inner_lo, hi: i }))
+            }
+        }
+        i += 1
+    }
+    fail transfusion.util.MsgError { msg: "unterminated raw string at byte ${start}" }
+}
+
+/// Lexes a Blood data-expression manifest into tokens and `//` comment spans.
+priv fn lex_manifest(src: str) -> Lexed fails { transfusion.util.MsgError } {
+    let n = src.len()
+    let i: u64 = 0
+    let tokens: Vec<Token> = []
+    let comments: Vec<Span> = []
+    while i < n {
+        let b = src.byte(i)
+        if transfusion.util.is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            let lo = i
+            i += 2
+            while i < n && src.byte(i) != 10 {
+                i += 1
+            }
+            comments.push(Span { lo, hi: i })
+            continue
+        }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            fail transfusion.util.MsgError { msg: "block comments are not permitted in Blood manifests (byte ${i})" }
+        }
+        if b == 34 {
+            if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                let (val, inner_hi, end) = lex_multiline_str(src, i)?
+                tokens.push(Token { kind: .MultiStr, text: val, span: Span { lo: i, hi: end }, inner: Span { lo: i + 3, hi: inner_hi } })
+                i = end
+                continue
+            }
+            let (val, inner_hi, end) = lex_quoted_str(src, i)?
+            tokens.push(Token { kind: .Str, text: val, span: Span { lo: i, hi: end }, inner: Span { lo: i + 1, hi: inner_hi } })
+            i = end
+            continue
+        }
+        if b == 114 {
+            if (lex_raw_str(src, i)?) is .Some((val, sp, inner)) {
+                tokens.push(Token { kind: .RawStr, text: val, span: sp, inner })
+                i = sp.hi
+                continue
+            }
+        }
+        if b == 123 { tokens.push(Token { kind: .LBrace, text: "{", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 125 { tokens.push(Token { kind: .RBrace, text: "}", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 91 { tokens.push(Token { kind: .LBracket, text: "[", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 93 { tokens.push(Token { kind: .RBracket, text: "]", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 58 { tokens.push(Token { kind: .Colon, text: ":", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 44 { tokens.push(Token { kind: .Comma, text: ",", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 46 { tokens.push(Token { kind: .Dot, text: ".", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if b == 61 { tokens.push(Token { kind: .Eq, text: "=", span: Span { lo: i, hi: i + 1 }, inner: Span { lo: i, hi: i + 1 } }); i += 1; continue }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let lo = i
+            i += 1
+            while i < n && (transfusion.util.is_ident_byte(src.byte(i)) || src.byte(i) == 45) {
+                if src.byte(i) == 45 {
+                    break
+                }
+                i += 1
+            }
+            let v: view str = src[lo..i]
+            let s = v.to_owned()
+            tokens.push(Token { kind: .Ident, text: s, span: Span { lo, hi: i }, inner: Span { lo, hi: i } })
+            continue
+        }
+        let lo = i
+        i += 1
+        while i < n {
+            let c = src.byte(i)
+            if transfusion.util.is_ascii_ws(c) || c == 123 || c == 125 || c == 91 || c == 93 || c == 58 || c == 44 || c == 46 || c == 61 || c == 34 || c == 47 {
+                break
+            }
+            i += 1
+        }
+        let v: view str = src[lo..i]
+        tokens.push(Token { kind: .Other, text: v.to_owned(), span: Span { lo, hi: i }, inner: Span { lo, hi: i } })
+    }
+    Lexed { tokens, comments }
+}
+
+priv fn is_str_tok(t: Token) -> bool {
+    match t.kind {
+        .Str => true
+        .RawStr => true
+        .MultiStr => true
+        _ => false
+    }
+}
+
+priv fn find_matching(tokens: [Token], open_idx: u64, is_brace: bool) -> u64 fails { transfusion.util.MsgError } {
+    let depth: u64 = 1
+    let i = open_idx + 1
+    while i < tokens.len() {
+        let k = tokens[i].kind
+        if is_brace {
+            match k {
+                .LBrace => depth += 1
+                .RBrace => {
+                    depth -= 1
+                    if depth == 0 { return i }
+                }
+                _ => {}
+            }
+        } else {
+            match k {
+                .LBracket => depth += 1
+                .RBracket => {
+                    depth -= 1
+                    if depth == 0 { return i }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    fail transfusion.util.MsgError { msg: "unbalanced delimiter in manifest" }
+}
+
+/// Skips one value expression starting at `pos`, returning the index immediately after it.
+priv fn skip_value(tokens: [Token], pos: u64, limit: u64) -> u64 fails { transfusion.util.MsgError } {
+    let i = pos
+    if i >= limit { return limit }
+    while i < limit {
+        match tokens[i].kind {
+            .Comma => return i
+            .RBrace => return i
+            .RBracket => return i
+            .LBrace => {
+                let end = find_matching(tokens, i, true)?
+                i = end + 1
+            }
+            .LBracket => {
+                let end = find_matching(tokens, i, false)?
+                i = end + 1
+            }
+            .Ident => {
+                if i + 1 < limit && (tokens[i + 1].kind) is .Colon {
+                    if i != pos { return i }
+                }
+                i += 1
+            }
+            _ => i += 1
+        }
+    }
+    i
+}
+
+/// Reads a bracketed list of strings or leading-dot / dotted capability tokens.
+priv fn parse_token_list(tokens: [Token], open_idx: u64) -> (Vec<StrSpan>, u64) fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, false)?
+    let out: Vec<StrSpan> = []
+    let i = open_idx + 1
+    while i < close_idx {
+        let t = tokens[i]
+        if (t.kind) is .Comma {
+            i += 1
+            continue
+        }
+        if is_str_tok(t) {
+            out.push(StrSpan { value: t.text.clone(), span: t.span, inner: t.inner })
+            i += 1
+            continue
+        }
+        if (t.kind) is .Dot {
+            let lo = t.span.lo
+            let hi = t.span.hi
+            let val = "."
+            i += 1
+            while i < close_idx {
+                let nt = tokens[i]
+                match nt.kind {
+                    .Ident => {
+                        val.push(nt.text)
+                        hi = nt.span.hi
+                        i += 1
+                    }
+                    .Dot => {
+                        val.push(".")
+                        hi = nt.span.hi
+                        i += 1
+                    }
+                    _ => break
+                }
+            }
+            out.push(StrSpan { value: val, span: Span { lo, hi }, inner: Span { lo, hi } })
+            continue
+        }
+        if (t.kind) is .Ident {
+            let lo = t.span.lo
+            let hi = t.span.hi
+            let val = t.text.clone()
+            i += 1
+            while i < close_idx {
+                let nt = tokens[i]
+                match nt.kind {
+                    .Dot => {
+                        val.push(".")
+                        hi = nt.span.hi
+                        i += 1
+                    }
+                    .Ident => {
+                        val.push(nt.text)
+                        hi = nt.span.hi
+                        i += 1
+                    }
+                    _ => break
+                }
+            }
+            out.push(StrSpan { value: val, span: Span { lo, hi }, inner: Span { lo, hi } })
+            continue
+        }
+        i += 1
+    }
+    (out, close_idx + 1)
+}
+
+priv struct DepSourceBlock {
+    url: Option<str>,
+    path: Option<str>,
+    rev: Option<StrSpan>,
+    hash: Option<StrSpan>,
+    next_idx: u64,
+}
+
+priv fn parse_dep_source_block(tokens: [Token], open_idx: u64) -> DepSourceBlock fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, true)?
+    let url: Option<str> = .None
+    let path: Option<str> = .None
+    let rev: Option<StrSpan> = .None
+    let hash: Option<StrSpan> = .None
+    let i = open_idx + 1
+    while i < close_idx {
+        if (tokens[i].kind) is .Comma { i += 1; continue }
+        if (tokens[i].kind) is .Ident && i + 1 < close_idx && (tokens[i + 1].kind) is .Colon {
+            let key = tokens[i].text
+            let vi = i + 2
+            if vi < close_idx && is_str_tok(tokens[vi]) {
+                let s = StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner }
+                if key == "url" || key == "git" || key == "repo" { url = .Some(s.value.clone()) }
+                else if key == "path" { path = .Some(s.value.clone()) }
+                else if key == "rev" { rev = .Some(s) }
+                else if key == "hash" { hash = .Some(s) }
+                i = vi + 1
+                continue
+            }
+            i = skip_value(tokens, vi, close_idx)?
+            continue
+        }
+        i += 1
+    }
+    DepSourceBlock { url, path, rev, hash, next_idx: close_idx + 1 }
+}
+
+/// Resolves the variant identifier index for `.Variant` or `EnumType.Variant` (including `pkg.EnumType.Variant`).
+priv fn resolve_source_variant_idx(tokens: [Token], start_idx: u64, limit: u64) -> Option<u64> {
+    if start_idx >= limit { return .None }
+    if (tokens[start_idx].kind) is .Dot {
+        if start_idx + 1 < limit && (tokens[start_idx + 1].kind) is .Ident {
+            return .Some(start_idx + 1)
+        }
+        return .None
+    }
+    if (tokens[start_idx].kind) is .Ident {
+        let j = start_idx
+        while j + 2 < limit && (tokens[j + 1].kind) is .Dot && (tokens[j + 2].kind) is .Ident {
+            j += 2
+        }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn parse_dep_node(tokens: [Token], start_idx: u64, open_idx: u64) -> (DepNode, u64) fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, true)?
+    let name = ""
+    let src_kind: Option<DepSource> = .None
+    let flat_url: Option<str> = .None
+    let flat_path: Option<str> = .None
+    let flat_rev: Option<StrSpan> = .None
+    let flat_hash: Option<StrSpan> = .None
+    let caps: Option<Vec<StrSpan>> = .None
+    let caps_span: Option<Span> = .None
+    let allow_ffi = false
+    let allow_callbacks: Option<Vec<StrSpan>> = .None
+    let i = open_idx + 1
+    while i < close_idx {
+        if (tokens[i].kind) is .Comma { i += 1; continue }
+        if (tokens[i].kind) is .Ident && i + 1 < close_idx && (tokens[i + 1].kind) is .Colon {
+            let key = tokens[i].text
+            let vi = i + 2
+            if key == "name" && vi < close_idx && is_str_tok(tokens[vi]) {
+                name = tokens[vi].text.clone()
+                i = vi + 1
+                continue
+            }
+            if key == "allow_ffi" && vi < close_idx && (tokens[vi].kind) is .Ident {
+                allow_ffi = tokens[vi].text == "true"
+                i = vi + 1
+                continue
+            }
+            if key == "allow_callbacks" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (cbs, nxt) = parse_token_list(tokens, vi)?
+                allow_callbacks = .Some(cbs)
+                i = nxt
+                continue
+            }
+            if key == "caps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let c_close = find_matching(tokens, vi, false)?
+                caps_span = .Some(Span { lo: tokens[vi].span.lo, hi: tokens[c_close].span.hi })
+                let (cl, nxt) = parse_token_list(tokens, vi)?
+                caps = .Some(cl)
+                i = nxt
+                continue
+            }
+            if key == "source" && vi < close_idx {
+                if (resolve_source_variant_idx(tokens, vi, close_idx)) is .Some(si) {
+                    let variant = tokens[si].text
+                    if variant == "Blood" {
+                        src_kind = .Some(.Blood)
+                        i = si + 1
+                        continue
+                    }
+                    if variant == "Member" {
+                        src_kind = .Some(.Member)
+                        i = si + 1
+                        continue
+                    }
+                    if variant == "Path" && si + 1 < close_idx && (tokens[si + 1].kind) is .LBrace {
+                        let blk = parse_dep_source_block(tokens, si + 1)?
+                        src_kind = .Some(.Path { path: blk.path ?? "" })
+                        i = blk.next_idx
+                        continue
+                    }
+                    if variant == "Git" && si + 1 < close_idx && (tokens[si + 1].kind) is .LBrace {
+                        let blk = parse_dep_source_block(tokens, si + 1)?
+                        src_kind = .Some(.Git { url: blk.url ?? "", path: blk.path, rev: blk.rev, hash: blk.hash })
+                        i = blk.next_idx
+                        continue
+                    }
+                }
+                i = skip_value(tokens, vi, close_idx)?
+                continue
+            }
+            if (key == "git" || key == "url" || key == "repo") && vi < close_idx && is_str_tok(tokens[vi]) {
+                flat_url = .Some(tokens[vi].text.clone())
+                i = vi + 1
+                continue
+            }
+            if key == "path" && vi < close_idx && is_str_tok(tokens[vi]) {
+                flat_path = .Some(tokens[vi].text.clone())
+                i = vi + 1
+                continue
+            }
+            if key == "rev" && vi < close_idx && is_str_tok(tokens[vi]) {
+                flat_rev = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                i = vi + 1
+                continue
+            }
+            if key == "hash" && vi < close_idx && is_str_tok(tokens[vi]) {
+                flat_hash = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                i = vi + 1
+                continue
+            }
+            i = skip_value(tokens, vi, close_idx)?
+            continue
+        }
+        i += 1
+    }
+    let resolved_src: DepSource = match src_kind {
+        .Some(s) => s
+        .None => {
+            if (flat_url) is .Some(u) {
+                .Git { url: u, path: flat_path, rev: flat_rev, hash: flat_hash }
+            } else if (flat_path) is .Some(p) {
+                .Path { path: p }
+            } else if !name.is_empty() {
+                .Blood
+            } else {
+                .Unknown
+            }
+        }
+    }
+    let node_span = Span { lo: tokens[start_idx].span.lo, hi: tokens[close_idx].span.hi }
+    (DepNode { name, source: resolved_src, caps, caps_span, allow_ffi, allow_callbacks, node_span }, close_idx + 1)
+}
+
+priv fn parse_dep_list(tokens: [Token], open_idx: u64) -> (Vec<DepNode>, u64) fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, false)?
+    let out: Vec<DepNode> = []
+    let i = open_idx + 1
+    while i < close_idx {
+        if (tokens[i].kind) is .Ident && tokens[i].text == "Dep" && i + 1 < close_idx && (tokens[i + 1].kind) is .LBrace {
+            let (dep, nxt) = parse_dep_node(tokens, i, i + 1)?
+            out.push(dep)
+            i = nxt
+            continue
+        }
+        if (tokens[i].kind) is .LBrace {
+            let end = find_matching(tokens, i, true)?
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+    (out, close_idx + 1)
+}
+
+priv fn parse_grant_node(tokens: [Token], start_idx: u64, open_idx: u64) -> (GrantNode, u64) fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, true)?
+    let source = ""
+    let source_kind = "Raw"
+    let has_source = false
+    let open_brace_hi = tokens[open_idx].span.hi
+    let git_url: Option<str> = .None
+    let git_path: Option<str> = .None
+    let git_rev: Option<StrSpan> = .None
+    let git_hash: Option<StrSpan> = .None
+    let caps: Option<Vec<StrSpan>> = .None
+    let caps_span: Option<Span> = .None
+    let via: Vec<StrSpan> = []
+    let allow_ffi = false
+    let allow_callbacks: Option<Vec<StrSpan>> = .None
+    let i = open_idx + 1
+    while i < close_idx {
+        if (tokens[i].kind) is .Comma { i += 1; continue }
+        if (tokens[i].kind) is .Ident && i + 1 < close_idx && (tokens[i + 1].kind) is .Colon {
+            let key = tokens[i].text
+            let vi = i + 2
+            if key == "source" && vi < close_idx {
+                has_source = true
+                if is_str_tok(tokens[vi]) {
+                    source = tokens[vi].text.clone()
+                    source_kind = "Raw"
+                    i = vi + 1
+                    continue
+                }
+                if (resolve_source_variant_idx(tokens, vi, close_idx)) is .Some(si) {
+                    let variant = tokens[si].text
+                    if variant == "Blood" {
+                        source_kind = "Blood"
+                    } else if variant == "Member" {
+                        source_kind = "Member"
+                    } else if variant == "Path" {
+                        source_kind = "Path"
+                        if si + 1 < close_idx && (tokens[si + 1].kind) is .LBrace {
+                            let blk = parse_dep_source_block(tokens, si + 1)?
+                            git_path = blk.path
+                        }
+                    } else if variant == "Git" {
+                        source_kind = "Git"
+                        if si + 1 < close_idx && (tokens[si + 1].kind) is .LBrace {
+                            let blk = parse_dep_source_block(tokens, si + 1)?
+                            git_url = blk.url
+                            git_path = blk.path
+                            git_rev = blk.rev
+                            git_hash = blk.hash
+                        }
+                    }
+                }
+                let src_end = skip_value(tokens, vi, close_idx)?
+                let s = ""
+                for j in vi..src_end {
+                    s.push(tokens[j].text)
+                }
+                source = s
+                i = src_end
+                continue
+            }
+            if key == "allow_ffi" && vi < close_idx && (tokens[vi].kind) is .Ident {
+                allow_ffi = tokens[vi].text == "true"
+                i = vi + 1
+                continue
+            }
+            if key == "allow_callbacks" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (cbs, nxt) = parse_token_list(tokens, vi)?
+                allow_callbacks = .Some(cbs)
+                i = nxt
+                continue
+            }
+            if key == "caps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let c_close = find_matching(tokens, vi, false)?
+                caps_span = .Some(Span { lo: tokens[vi].span.lo, hi: tokens[c_close].span.hi })
+                let (cl, nxt) = parse_token_list(tokens, vi)?
+                caps = .Some(cl)
+                i = nxt
+                continue
+            }
+            if key == "via" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (vl, nxt) = parse_token_list(tokens, vi)?
+                via = vl
+                i = nxt
+                continue
+            }
+            i = skip_value(tokens, vi, close_idx)?
+            continue
+        }
+        i += 1
+    }
+    let node_span = Span { lo: tokens[start_idx].span.lo, hi: tokens[close_idx].span.hi }
+    (GrantNode { source, source_kind, has_source, open_brace_hi, git_url, git_path, git_rev, git_hash, caps, caps_span, via, allow_ffi, allow_callbacks, node_span }, close_idx + 1)
+}
+
+priv fn parse_grant_list(tokens: [Token], open_idx: u64) -> (Vec<GrantNode>, u64) fails { transfusion.util.MsgError } {
+    let close_idx = find_matching(tokens, open_idx, false)?
+    let out: Vec<GrantNode> = []
+    let i = open_idx + 1
+    while i < close_idx {
+        if (tokens[i].kind) is .Ident && tokens[i].text == "Grant" && i + 1 < close_idx && (tokens[i + 1].kind) is .LBrace {
+            let (g, nxt) = parse_grant_node(tokens, i, i + 1)?
+            out.push(g)
+            i = nxt
+            continue
+        }
+        if (tokens[i].kind) is .LBrace {
+            let end = find_matching(tokens, i, true)?
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+    (out, close_idx + 1)
+}
+
+/// Parses a Blood `Package { ... }` or `Workspace { ... }` manifest into a typed AST with spans.
+pub fn parse_manifest(src: str) -> ManifestAst fails { transfusion.util.MsgError } {
+    let lexed = lex_manifest(src)?
+    let tokens = lexed.tokens
+    let i: u64 = 0
+    let found_idx: Option<u64> = .None
+    while i < tokens.len() {
+        if (tokens[i].kind) is .Ident && (tokens[i].text == "Package" || tokens[i].text == "Workspace") {
+            if i + 1 < tokens.len() && (tokens[i + 1].kind) is .LBrace {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    let .Some(root_i) = found_idx else {
+        fail transfusion.util.MsgError { msg: "manifest missing top-level Package { ... } or Workspace { ... } block" }
+    }
+    let kind = tokens[root_i].text.clone()
+    let open_idx = root_i + 1
+    let close_idx = find_matching(tokens.view_of(), open_idx, true)?
+    let root_span = Span { lo: tokens[open_idx].span.lo, hi: tokens[close_idx].span.hi }
+
+    let name: Option<StrSpan> = .None
+    let src_dir: Option<StrSpan> = .None
+    let entry: Option<StrSpan> = .None
+    let toolchain: Option<StrSpan> = .None
+    let toolchain_count: u64 = 0
+    let members: Vec<StrSpan> = []
+    let deps: Vec<DepNode> = []
+    let test_deps: Vec<DepNode> = []
+    let grants: Vec<GrantNode> = []
+    let root_caps: Option<Vec<StrSpan>> = .None
+    let root_test_caps: Option<Vec<StrSpan>> = .None
+
+    let p = open_idx + 1
+    while p < close_idx {
+        if (tokens[p].kind) is .Comma { p += 1; continue }
+        if (tokens[p].kind) is .Ident && p + 1 < close_idx && (tokens[p + 1].kind) is .Colon {
+            let key = tokens[p].text
+            let vi = p + 2
+            if key == "name" && vi < close_idx && is_str_tok(tokens[vi]) {
+                name = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                p = vi + 1
+                continue
+            }
+            if key == "src" && vi < close_idx && is_str_tok(tokens[vi]) {
+                src_dir = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                p = vi + 1
+                continue
+            }
+            if key == "entry" && vi < close_idx && is_str_tok(tokens[vi]) {
+                entry = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                p = vi + 1
+                continue
+            }
+            if key == "toolchain" && vi < close_idx && is_str_tok(tokens[vi]) {
+                toolchain_count += 1
+                if (toolchain) is .None {
+                    toolchain = .Some(StrSpan { value: tokens[vi].text.clone(), span: tokens[vi].span, inner: tokens[vi].inner })
+                }
+                p = vi + 1
+                continue
+            }
+            if key == "members" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (ms, nxt) = parse_token_list(tokens.view_of(), vi)?
+                members = ms
+                p = nxt
+                continue
+            }
+            if key == "deps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (ds, nxt) = parse_dep_list(tokens.view_of(), vi)?
+                deps = ds
+                p = nxt
+                continue
+            }
+            if key == "test_deps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (ds, nxt) = parse_dep_list(tokens.view_of(), vi)?
+                test_deps = ds
+                p = nxt
+                continue
+            }
+            if key == "grants" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (gs, nxt) = parse_grant_list(tokens.view_of(), vi)?
+                grants = gs
+                p = nxt
+                continue
+            }
+            if key == "caps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (cs, nxt) = parse_token_list(tokens.view_of(), vi)?
+                root_caps = .Some(cs)
+                p = nxt
+                continue
+            }
+            if key == "test_caps" && vi < close_idx && (tokens[vi].kind) is .LBracket {
+                let (cs, nxt) = parse_token_list(tokens.view_of(), vi)?
+                root_test_caps = .Some(cs)
+                p = nxt
+                continue
+            }
+            p = skip_value(tokens.view_of(), vi, close_idx)?
+            continue
+        }
+        p += 1
+    }
+
+    ManifestAst {
+        kind,
+        name,
+        src_dir,
+        entry,
+        toolchain,
+        toolchain_count,
+        duplicate_toolchain: toolchain_count > 1,
+        members,
+        deps,
+        test_deps,
+        grants,
+        root_caps,
+        root_test_caps,
+        root_span,
+        comment_spans: lexed.comments,
+    }
+}
+
+/// Parses a manifest and fails closed if duplicate top-level `toolchain:` fields exist.
+pub fn parse_manifest_strict(src: str) -> ManifestAst fails { transfusion.util.MsgError } {
+    let ast = parse_manifest(src)?
+    if ast.duplicate_toolchain {
+        fail transfusion.util.MsgError { msg: "duplicate top-level toolchain field detected (${ast.toolchain_count} occurrences)" }
+    }
+    ast
+}
+
+priv fn overlaps_comment(comments: [Span], lo: u64, hi: u64) -> bool {
+    if lo == hi { return false }
+    for c in comments {
+        if lo < c.hi && c.lo < hi {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies non-overlapping `TextEdit`s losslessly and verifies round-trip parsing.
+pub fn apply_edits(src: str, edits: [TextEdit]) -> str fails { transfusion.util.MsgError } {
+    let before = parse_manifest_strict(src)?
+    if edits.len() == 0 {
+        return src.clone()
+    }
+    let sorted: Vec<TextEdit> = []
+    for e in edits {
+        if e.lo > e.hi || e.hi > src.len() {
+            fail transfusion.util.MsgError { msg: "edit '${e.rule}' out of bounds (${e.lo}..${e.hi} of ${src.len()})" }
+        }
+        let actual_v: view str = src[e.lo..e.hi]
+        if actual_v.to_owned() != e.expected {
+            fail transfusion.util.MsgError { msg: "edit '${e.rule}' expected bytes mismatch at ${e.lo}..${e.hi}" }
+        }
+        if overlaps_comment(before.comment_spans.view_of(), e.lo, e.hi) {
+            fail transfusion.util.MsgError { msg: "edit '${e.rule}' refuses to overwrite comment trivia at ${e.lo}..${e.hi}" }
+        }
+        sorted.push(e.clone())
+    }
+    sorted.sort_by_key({ e =>
+        let p1 = ""; std.text.push_u64_pad_start(mut p1, e.lo, 20, std.text.Char('0'))
+        let p2 = ""; std.text.push_u64_pad_start(mut p2, e.hi, 20, std.text.Char('0'))
+        "${p1}\0${p2}"
+    })
+    for i in 1u64..sorted.len() {
+        if sorted[i].lo < sorted[i - 1].hi {
+            fail transfusion.util.MsgError { msg: "overlapping edits '${sorted[i - 1].rule}' and '${sorted[i].rule}'" }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let cursor: u64 = 0
+    for e in sorted {
+        let pre: view str = src[cursor..e.lo]
+        out.push_str(pre.to_owned())
+        out.push_str(e.replacement)
+        cursor = e.hi
+    }
+    let tail: view str = src[cursor..src.len()]
+    out.push_str(tail.to_owned())
+    let patched = try { std.bytes.Bytes.into_str(move out)? } catch {
+        _ => fail transfusion.util.MsgError { msg: "patched manifest produced invalid UTF-8" }
+    }
+    let _ = parse_manifest_strict(patched)?
+    patched
+}
+
+/// Builds a `TextEdit` setting or inserting the top-level `toolchain:` version string.
+pub fn edit_set_toolchain(src: str, ast: ManifestAst, new_ver: str) -> Option<TextEdit> {
+    if (ast.toolchain) is .Some(tc) {
+        if tc.value == new_ver { return .None }
+        let exp_v: view str = src[tc.inner.lo..tc.inner.hi]
+        return .Some(TextEdit {
+            lo: tc.inner.lo,
+            hi: tc.inner.hi,
+            expected: exp_v.to_owned(),
+            replacement: new_ver.clone(),
+            rule: "set_toolchain",
+        })
+    }
+    let insert_at = ast.root_span.lo + 1
+    if insert_at > src.len() { return .None }
+    .Some(TextEdit {
+        lo: insert_at,
+        hi: insert_at,
+        expected: "",
+        replacement: "\n    toolchain: \"${new_ver}\"",
+        rule: "insert_toolchain",
+    })
+}
+
+priv fn has_cap_token(caps: [StrSpan], cap: str) -> bool {
+    for c in caps {
+        if c.value == cap { return true }
+    }
+    false
+}
+
+priv fn build_add_cap_edit(
+    src: str,
+    caps_opt: Option<Vec<StrSpan>>,
+    caps_span: Option<Span>,
+    node_span: Span,
+    cap_token: str,
+    rule: str,
+) -> Option<TextEdit> {
+    if (caps_opt) is .Some(cs) {
+        if has_cap_token(cs.view_of(), cap_token) { return .None }
+        if (caps_span) is .Some(sp) {
+            if cs.len() == 0 {
+                let exp_v: view str = src[sp.lo..sp.hi]
+                return .Some(TextEdit {
+                    lo: sp.lo,
+                    hi: sp.hi,
+                    expected: exp_v.to_owned(),
+                    replacement: "[${cap_token}]",
+                    rule: rule.clone(),
+                })
+            }
+            let last = cs[cs.len() - 1]
+            let at = last.span.hi
+            return .Some(TextEdit {
+                lo: at,
+                hi: at,
+                expected: "",
+                replacement: ", ${cap_token}",
+                rule: rule.clone(),
+            })
+        }
+    }
+    let close_pos = if node_span.hi > 0 { node_span.hi - 1 } else { return .None }
+    let exp_v: view str = src[close_pos..node_span.hi]
+    if exp_v.to_owned() != "}" { return .None }
+    let prev = close_pos
+    while prev > node_span.lo && transfusion.util.is_ascii_ws(src.byte(prev - 1)) {
+        prev -= 1
+    }
+    let prev_b: u8 = if prev > node_span.lo { src.byte(prev - 1) } else { 123 }
+    let sep = if prev_b == 44 || prev_b == 123 { " " } else { ", " }
+    .Some(TextEdit {
+        lo: close_pos,
+        hi: node_span.hi,
+        expected: "}",
+        replacement: "${sep}caps: [${cap_token}] }",
+        rule: rule.clone(),
+    })
+}
+
+/// Builds a `TextEdit` adding `cap_token` (for example `".Random"`) to a dependency.
+pub fn edit_add_dep_cap(src: str, ast: ManifestAst, dep_name: str, cap_token: str) -> Option<TextEdit> {
+    let all_deps: Vec<DepNode> = []
+    for d in ast.deps { all_deps.push(d.clone()) }
+    for d in ast.test_deps { all_deps.push(d.clone()) }
+    for d in all_deps {
+        if d.name != dep_name { continue }
+        return build_add_cap_edit(src, d.caps, d.caps_span, d.node_span, cap_token, "add_dep_cap:${dep_name}:${cap_token}")
+    }
+    .None
+}
+
+/// Builds `TextEdit`s adding `cap_token` to ALL `Grant` entries whose terminal `via` equals `dep_name`.
+pub fn edit_add_grant_caps(src: str, ast: ManifestAst, dep_name: str, cap_token: str) -> Vec<TextEdit> {
+    let out: Vec<TextEdit> = []
+    for g in ast.grants {
+        if g.via.len() == 0 { continue }
+        let last = g.via[g.via.len() - 1]
+        if last.value == dep_name {
+            if (build_add_cap_edit(src, g.caps, g.caps_span, g.node_span, cap_token, "add_grant_cap:${dep_name}:${cap_token}")) is .Some(ed) {
+                out.push(ed)
+            }
+        }
+    }
+    out
+}
+
+/// Builds lossless `TextEdit`s inserting `source: .Blood,` into legacy `Grant { ... }` entries missing `source:`.
+pub fn edit_add_missing_grant_sources(src: str, ast: ManifestAst) -> Vec<TextEdit> {
+    let out: Vec<TextEdit> = []
+    for g in ast.grants {
+        if g.has_source { continue }
+        let at = g.open_brace_hi
+        if at == 0 || at > src.len() { continue }
+        // Preserve single-line vs multi-line formatting around `{`.
+        let is_multiline = at < src.len() && (src.byte(at) == 10u8 || src.byte(at) == 13u8)
+        let rep = if is_multiline {
+            // Match indentation of the next line if present, else default 8 spaces.
+            let p = at
+            while p < src.len() && (src.byte(p) == 10u8 || src.byte(p) == 13u8) { p += 1 }
+            let ind_lo = p
+            while p < src.len() && (src.byte(p) == 32u8 || src.byte(p) == 9u8) { p += 1 }
+            let ind = if p > ind_lo {
+                let iv: view str = src[ind_lo..p]
+                iv.to_owned()
+            } else {
+                "        "
+            }
+            "\n${ind}source: .Blood,"
+        } else {
+            " source: .Blood,"
+        }
+        out.push(TextEdit {
+            lo: at,
+            hi: at,
+            expected: "",
+            replacement: rep,
+            rule: "add_grant_source",
+        })
+    }
+    out
+}
+
+/// Returns true if `s` is an exact 40-character hexadecimal Git commit SHA.
+pub fn is_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0u64..40 {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Builds a `TextEdit` updating `rev:` on a `.Git` dependency.
+priv fn edit_set_git_rev(src: str, ast: ManifestAst, dep_name: str, new_rev: str) -> Option<TextEdit> {
+    let all_deps: Vec<DepNode> = []
+    for d in ast.deps { all_deps.push(d.clone()) }
+    for d in ast.test_deps { all_deps.push(d.clone()) }
+    for d in all_deps {
+        if d.name != dep_name { continue }
+        if (d.source) is .Git { rev: .Some(rv), .. } {
+            if rv.value == new_rev { return .None }
+            let exp_v: view str = src[rv.inner.lo..rv.inner.hi]
+            return .Some(TextEdit {
+                lo: rv.inner.lo,
+                hi: rv.inner.hi,
+                expected: exp_v.to_owned(),
+                replacement: new_rev.clone(),
+                rule: "set_git_rev:${dep_name}",
+            })
+        }
+    }
+    .None
+}
+
+/// Detects stale Git deps/grants that couple `rev:` with `hash:` and therefore cannot be
+/// safely rewritten by updating `rev:` alone. Returns `(label, old_rev, new_rev)` tuples.
+pub fn find_coupled_git_hash_pins(
+    ast: ManifestAst,
+    url_to_head: Map<str, str>,
+) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let all_deps: Vec<DepNode> = []
+    for d in ast.deps { all_deps.push(d.clone()) }
+    for d in ast.test_deps { all_deps.push(d.clone()) }
+    for d in all_deps {
+        if (d.source) is .Git { url, rev: .Some(rv), hash: .Some(_), .. } {
+            if !is_hex40(rv.value) { continue }
+            let .Some(head) = url_to_head.get_cloned(url) else { continue }
+            if rv.value == head || !is_hex40(head) { continue }
+            out.push((d.name.clone(), rv.value.clone(), head))
+        }
+    }
+    for g in ast.grants {
+        let (.Some(url), .Some(rv), .Some(_)) = (g.git_url.clone(), g.git_rev.clone(), g.git_hash.clone()) else { continue }
+        if !is_hex40(rv.value) { continue }
+        let .Some(head) = url_to_head.get_cloned(url) else { continue }
+        if rv.value == head || !is_hex40(head) { continue }
+        let label = if g.via.len() > 0 { g.via[g.via.len() - 1].value.clone() } else { "grant" }
+        out.push((label, rv.value.clone(), head))
+    }
+    out
+}
+
+/// Builds lossless `TextEdit`s updating every 40-hex `rev:` pin on `.Git` deps/test_deps/grants
+/// whose `url` appears in `url_to_head`, differs from the resolved `HEAD`, and does not couple `hash:`.
+/// Returns `(dep_label, old_rev, new_rev, edit)` tuples.
+pub fn edit_refresh_git_revs(
+    src: str,
+    ast: ManifestAst,
+    url_to_head: Map<str, str>,
+) -> Vec<(str, str, str, TextEdit)> {
+    let out: Vec<(str, str, str, TextEdit)> = []
+    let all_deps: Vec<DepNode> = []
+    for d in ast.deps { all_deps.push(d.clone()) }
+    for d in ast.test_deps { all_deps.push(d.clone()) }
+    for d in all_deps {
+        if (d.source) is .Git { url, rev: .Some(rv), hash, .. } {
+            if (hash) is .Some(_) { continue }
+            if !is_hex40(rv.value) { continue }
+            let .Some(head) = url_to_head.get_cloned(url) else { continue }
+            if rv.value == head || !is_hex40(head) { continue }
+            let exp_v: view str = src[rv.inner.lo..rv.inner.hi]
+            out.push((
+                d.name.clone(),
+                rv.value.clone(),
+                head.clone(),
+                TextEdit {
+                    lo: rv.inner.lo,
+                    hi: rv.inner.hi,
+                    expected: exp_v.to_owned(),
+                    replacement: head,
+                    rule: "refresh_git_pin",
+                },
+            ))
+        }
+    }
+    for g in ast.grants {
+        if (g.git_hash) is .Some(_) { continue }
+        let (.Some(url), .Some(rv)) = (g.git_url.clone(), g.git_rev.clone()) else { continue }
+        if !is_hex40(rv.value) { continue }
+        let .Some(head) = url_to_head.get_cloned(url) else { continue }
+        if rv.value == head || !is_hex40(head) { continue }
+        let label = if g.via.len() > 0 { g.via[g.via.len() - 1].value.clone() } else { "grant" }
+        let exp_v: view str = src[rv.inner.lo..rv.inner.hi]
+        out.push((
+            label,
+            rv.value.clone(),
+            head.clone(),
+            TextEdit {
+                lo: rv.inner.lo,
+                hi: rv.inner.hi,
+                expected: exp_v.to_owned(),
+                replacement: head,
+                rule: "refresh_git_pin",
+            },
+        ))
+    }
+    out
+}
+
+priv fn diff_cap_lists(target: str, field: str, before: [StrSpan], after: [StrSpan], mut out: Vec<CapWidening>) {
+    for c in after {
+        if !has_cap_token(before, c.value) {
+            out.push(CapWidening { target: target.clone(), field: field.clone(), added: c.value.clone() })
+        }
+    }
+}
+
+priv fn find_dep(deps: [DepNode], name: str) -> Option<DepNode> {
+    for d in deps {
+        if d.name == name { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn grant_identity_mode(g: GrantNode, ignore_git_rev: bool) -> str {
+    let vs: Vec<str> = []
+    for v in g.via { vs.push(v.value.clone()) }
+    let via_s = std.text.join(vs, "\0")
+    match g.source_kind {
+        "Git" => {
+            let rev_s = if ignore_git_rev {
+                ""
+            } else {
+                match g.git_rev { .Some(r) => r.value.clone(), .None => "" }
+            }
+            let hash_s = match g.git_hash { .Some(h) => h.value.clone(), .None => "" }
+            "Git\0${g.git_url ?? ""}\0${g.git_path ?? ""}\0${rev_s}\0${hash_s}\0${via_s}"
+        }
+        "Path" => "Path\0${g.git_path ?? ""}\0${via_s}"
+        "Blood" => "Blood\0${via_s}"
+        "Member" => "Member\0${via_s}"
+        _ => {
+            if !g.has_source && g.source.is_empty() {
+                "Blood\0${via_s}"
+            } else {
+                "Raw\0${g.source}\0${via_s}"
+            }
+        }
+    }
+}
+
+priv fn find_grant_by_identity(grants: [GrantNode], target: GrantNode, ignore_git_rev: bool) -> Option<GrantNode> {
+    let key = grant_identity_mode(target, ignore_git_rev)
+    for g in grants {
+        if grant_identity_mode(g, ignore_git_rev) == key { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn diff_cap_opts(
+    target: str,
+    field: str,
+    before: Option<Vec<StrSpan>>,
+    after: Option<Vec<StrSpan>>,
+    mut out: Vec<CapWidening>,
+) {
+    match (before, after) {
+        (.None, .None) => {}
+        (.None, .Some(a)) => {
+            for c in a {
+                out.push(CapWidening { target: target.clone(), field: field.clone(), added: c.value.clone() })
+            }
+        }
+        (.Some(_), .None) => {
+            out.push(CapWidening { target: target.clone(), field: field.clone(), added: "<unbounded>" })
+        }
+        (.Some(b), .Some(a)) => {
+            diff_cap_lists(target, field, b.view_of(), a.view_of(), mut out)
+        }
+    }
+}
+
+priv fn diff_empty_default_lists(
+    target: str,
+    field: str,
+    before: Option<Vec<StrSpan>>,
+    after: Option<Vec<StrSpan>>,
+    mut out: Vec<CapWidening>,
+) {
+    let b_list: Vec<StrSpan> = match before { .Some(v) => v, .None => [] }
+    let a_list: Vec<StrSpan> = match after { .Some(v) => v, .None => [] }
+    diff_cap_lists(target, field, b_list.view_of(), a_list.view_of(), mut out)
+}
+
+priv fn diff_ordered_via(target: str, before: [StrSpan], after: [StrSpan], mut out: Vec<CapWidening>) {
+    if before.len() != after.len() {
+        let joined: Vec<str> = []
+        for s in after { joined.push(s.value.clone()) }
+        out.push(CapWidening { target: target.clone(), field: "via", added: std.text.join(joined, " -> ") })
+        return
+    }
+    for i in 0u64..after.len() {
+        if before[i].value != after[i].value {
+            let joined: Vec<str> = []
+            for s in after { joined.push(s.value.clone()) }
+            out.push(CapWidening { target: target.clone(), field: "via", added: std.text.join(joined, " -> ") })
+            return
+        }
+    }
+}
+
+/// Compares before/after ASTs and returns every capability, grant, FFI, or callback widening.
+/// When `allow_git_rev_change` is false (default), Git `rev` and `hash` are both part of grant identity.
+pub fn check_cap_monotonicity_mode(before: ManifestAst, after: ManifestAst, allow_git_rev_change: bool) -> Vec<CapWidening> {
+    let out: Vec<CapWidening> = []
+    diff_cap_opts("package", "caps", before.root_caps, after.root_caps, mut out)
+    diff_cap_opts("package", "test_caps", before.root_test_caps, after.root_test_caps, mut out)
+    for ad in after.deps {
+        match find_dep(before.deps.view_of(), ad.name) {
+            .Some(bd) => {
+                diff_cap_opts("dep:${ad.name}", "caps", bd.caps, ad.caps, mut out)
+                if !bd.allow_ffi && ad.allow_ffi {
+                    out.push(CapWidening { target: "dep:${ad.name}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("dep:${ad.name}", "allow_callbacks", bd.allow_callbacks, ad.allow_callbacks, mut out)
+            }
+            .None => {
+                diff_cap_opts("dep:${ad.name}", "caps", .None, ad.caps, mut out)
+                if ad.allow_ffi {
+                    out.push(CapWidening { target: "dep:${ad.name}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("dep:${ad.name}", "allow_callbacks", .None, ad.allow_callbacks, mut out)
+            }
+        }
+    }
+    for ad in after.test_deps {
+        match find_dep(before.test_deps.view_of(), ad.name) {
+            .Some(bd) => {
+                diff_cap_opts("test_dep:${ad.name}", "caps", bd.caps, ad.caps, mut out)
+                if !bd.allow_ffi && ad.allow_ffi {
+                    out.push(CapWidening { target: "test_dep:${ad.name}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("test_dep:${ad.name}", "allow_callbacks", bd.allow_callbacks, ad.allow_callbacks, mut out)
+            }
+            .None => {
+                diff_cap_opts("test_dep:${ad.name}", "caps", .None, ad.caps, mut out)
+                if ad.allow_ffi {
+                    out.push(CapWidening { target: "test_dep:${ad.name}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("test_dep:${ad.name}", "allow_callbacks", .None, ad.allow_callbacks, mut out)
+            }
+        }
+    }
+    for ag in after.grants {
+        match find_grant_by_identity(before.grants.view_of(), ag, allow_git_rev_change) {
+            .Some(bg) => {
+                diff_cap_opts("grant:${ag.source}", "caps", bg.caps, ag.caps, mut out)
+                if !bg.allow_ffi && ag.allow_ffi {
+                    out.push(CapWidening { target: "grant:${ag.source}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("grant:${ag.source}", "allow_callbacks", bg.allow_callbacks, ag.allow_callbacks, mut out)
+            }
+            .None => {
+                diff_cap_opts("grant:${ag.source}", "caps", .None, ag.caps, mut out)
+                diff_ordered_via("grant:${ag.source}", [], ag.via.view_of(), mut out)
+                if ag.allow_ffi {
+                    out.push(CapWidening { target: "grant:${ag.source}", field: "allow_ffi", added: "true" })
+                }
+                diff_empty_default_lists("grant:${ag.source}", "allow_callbacks", .None, ag.allow_callbacks, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Compares before/after ASTs and returns every capability, grant, FFI, or callback widening
+/// (strict grant identity including Git `rev` and `hash`).
+pub fn check_cap_monotonicity(before: ManifestAst, after: ManifestAst) -> Vec<CapWidening> {
+    check_cap_monotonicity_mode(before, after, false)
+}
+
+/// Options for `apply_edits_checked_opts`.
+@derive(Copy)
+pub struct ApplyCheckOpts {
+    pub allow_cap_widening: bool = false,
+    pub allow_git_rev_refresh: bool = false,
+}
+
+/// Applies edits with round-trip parse verification and capability monotonicity enforcement.
+pub fn apply_edits_checked_opts(
+    src: str,
+    edits: [TextEdit],
+    opts: ApplyCheckOpts,
+) -> (str, Vec<CapWidening>) fails { transfusion.util.MsgError } {
+    let before = parse_manifest_strict(src)?
+    let patched = apply_edits(src, edits)?
+    let after = parse_manifest_strict(patched)?
+    let widenings = check_cap_monotonicity_mode(before, after, opts.allow_git_rev_refresh)
+    if widenings.len() > 0 && !opts.allow_cap_widening {
+        let first = widenings[0]
+        fail transfusion.util.MsgError { msg: "cap_widening_required: ${first.target}.${first.field} adds ${first.added}" }
+    }
+    (patched, widenings)
+}
+
+/// Applies edits with round-trip parse verification and strict capability monotonicity enforcement.
+pub fn apply_edits_checked(
+    src: str,
+    edits: [TextEdit],
+    allow_cap_widening: bool,
+) -> (str, Vec<CapWidening>) fails { transfusion.util.MsgError } {
+    apply_edits_checked_opts(src, edits, ApplyCheckOpts { allow_cap_widening, allow_git_rev_refresh: false })?
+}

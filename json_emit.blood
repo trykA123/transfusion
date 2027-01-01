@@ -1,0 +1,129 @@
+namespace transfusion.json_emit
+
+/// Appends `n` levels of 2-space JSON indentation.
+pub fn indent(mut b: std.bytes.Bytes, depth: u64) {
+    for _ in 0u64..depth {
+        b.push_str("  ")
+    }
+}
+
+/// Appends `"key": ` at the current indent depth.
+pub fn key(mut b: std.bytes.Bytes, depth: u64, k: str) {
+    indent(mut b, depth)
+    std.json.push_str(mut b, k)
+    b.push_str(": ")
+}
+
+/// Appends a JSON string value.
+pub fn val_str(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut b, s)
+}
+
+/// Appends a JSON optional string (`"..."` or `null`).
+pub fn val_opt_str(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => std.json.push_str(mut b, s)
+        .None => b.push_str("null")
+    }
+}
+
+/// Appends a JSON bool (`true` or `false`).
+pub fn val_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v { b.push_str("true") } else { b.push_str("false") }
+}
+
+/// Appends a JSON unsigned integer.
+pub fn val_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64(v)
+}
+
+/// Appends a JSON optional signed 32-bit integer.
+pub fn val_opt_i32(mut b: std.bytes.Bytes, opt: Option<i32>) {
+    match opt {
+        .Some(v) => b.push_i64(v.to_i64())
+        .None => b.push_str("null")
+    }
+}
+
+/// Appends a JSON optional u64.
+pub fn val_opt_u64(mut b: std.bytes.Bytes, opt: Option<u64>) {
+    match opt {
+        .Some(v) => b.push_u64(v)
+        .None => b.push_str("null")
+    }
+}
+
+/// Appends a JSON optional finite f64 matching serde_json number style.
+pub fn val_opt_f64(mut b: std.bytes.Bytes, opt: Option<f64>) {
+    match opt {
+        .Some(v) => {
+            if std.f64.is_finite(v) {
+                let s = ""
+                std.text.push_f64_shortest(mut s, v)
+                if s == "-0" {
+                    b.push_str("-0.0")
+                } else {
+                    b.push_str(s)
+                    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                        b.push_str(".0")
+                    }
+                }
+            } else {
+                b.push_str("null")
+            }
+        }
+        .None => b.push_str("null")
+    }
+}
+
+/// Appends a JSON array of strings (inline `[]` if empty).
+pub fn val_str_array(mut b: std.bytes.Bytes, depth: u64, xs: [str]) {
+    if xs.len() == 0 {
+        b.push_str("[]")
+        return
+    }
+    b.push_str("[\n")
+    for i in 0u64..xs.len() {
+        indent(mut b, depth + 1)
+        std.json.push_str(mut b, xs[i])
+        if i + 1 < xs.len() {
+            b.push_str(",")
+        }
+        b.push_str("\n")
+    }
+    indent(mut b, depth)
+    b.push_str("]")
+}
+
+/// Appends a JSON array of u64 values (inline `[]` if empty).
+pub fn val_u64_array(mut b: std.bytes.Bytes, depth: u64, xs: [u64]) {
+    if xs.len() == 0 {
+        b.push_str("[]")
+        return
+    }
+    b.push_str("[\n")
+    for i in 0u64..xs.len() {
+        indent(mut b, depth + 1)
+        b.push_u64(xs[i])
+        if i + 1 < xs.len() {
+            b.push_str(",")
+        }
+        b.push_str("\n")
+    }
+    indent(mut b, depth)
+    b.push_str("]")
+}
+
+/// Appends trailing comma if `more` is true, then newline.
+pub fn end_field(mut b: std.bytes.Bytes, more: bool) {
+    if more {
+        b.push_str(",\n")
+    } else {
+        b.push_str("\n")
+    }
+}
+
+/// Finishes a JSON byte buffer into an owned UTF-8 string.
+pub fn finish(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(move b)
+}

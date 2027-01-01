@@ -1,0 +1,1461 @@
+namespace transfusion.card
+
+/// Stage execution entry recorded inside an `UpgradeReport`.
+pub struct StageResult {
+    pub name: str,
+    pub status: str,
+    pub duration_ms: u64,
+    pub detail: str,
+}
+
+/// Preview or applied manifest edit summary recorded in an `UpgradeReport`.
+pub struct PlannedEditSummary {
+    pub path: str,
+    pub rule: str,
+    pub summary: str,
+}
+
+/// Compact ABBA ratchet result embedded in an `UpgradeReport`.
+pub struct RatchetSummary {
+    pub ok: bool,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub size_delta_pct: Option<f64>,
+    pub old_median_us: u64,
+    pub new_median_us: u64,
+    pub latency_delta_pct: Option<f64>,
+    pub old_iqr_us: u64,
+    pub new_iqr_us: u64,
+    pub stderr_match: bool,
+}
+
+/// Unified versioned report produced by `plan`, `up`, `verify`, and `undo`.
+pub struct UpgradeReport {
+    pub schema_version: u64,
+    pub command: str,
+    pub ok: bool,
+    pub migration_ok: bool = false,
+    pub failed_stage: Option<str> = .None,
+    pub rollback_status: str = "not_needed",
+    pub status: str,
+    pub repo: str,
+    pub from: Option<str>,
+    pub to: Option<str>,
+    pub blood: Option<str>,
+    pub toolchain_variant: Option<str> = .None,
+    pub manifest_kind: str,
+    pub workspace_inventory: Option<transfusion.workspace_env.WorkspaceInventory> = .None,
+    pub stages: Vec<StageResult>,
+    pub planned_edits: Vec<PlannedEditSummary>,
+    pub rewrite_iterations: u64,
+    pub rewrite_summary: Option<str>,
+    pub check_ok: Option<bool>,
+    pub lint_ok: Option<bool>,
+    pub lint_errors: u64,
+    pub lint_warnings: u64,
+    pub tests_ok: Option<bool>,
+    pub rolled_back: bool,
+    pub rollback_errors: Vec<str>,
+    pub journal_path: Option<str>,
+    pub behavior_alerts: Vec<transfusion.packs.BehaviorAlert>,
+    pub fix_packets: Vec<transfusion.fix_packets.FixPacket>,
+    pub ratchet: Option<RatchetSummary>,
+}
+
+/// Escapes XML 1.0 text/attribute metacharacters and filters disallowed code points
+/// (controls `< 0x20` except `\t`/`\n`/`\r`, surrogates, `U+FFFE`, `U+FFFF`).
+pub fn xml_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp == 38 { out.push("&amp;") }
+        else if cp == 60 { out.push("&lt;") }
+        else if cp == 62 { out.push("&gt;") }
+        else if cp == 34 { out.push("&quot;") }
+        else if cp == 39 { out.push("&apos;") }
+        else if (cp < 32 && cp != 9 && cp != 10 && cp != 13)
+            || (cp >= 55296 && cp <= 57343)
+            || cp == 65534
+            || cp == 65535
+        {
+            let _ = cp
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Replaces `/<prefix>/<segment>` occurrences with `replacement` (UTF-8 codepoint safe).
+priv fn redact_prefixed_seg(input: str, prefix: str, replacement: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = input.len()
+    let pl = prefix.len()
+    while i < n {
+        if transfusion.util.starts_with_at(input, i, prefix) {
+            let j = i + pl
+            while j < n {
+                let c = input.byte(j)
+                if c == 47 || c == 32 || c == 9 || c == 10 || c == 13 || c == 34 || c == 39 || c == 58 || c == 41 {
+                    break
+                }
+                j += 1
+            }
+            if j > i + pl {
+                out.push(replacement)
+                i = j
+                continue
+            }
+        }
+        let d = std.text.decode_char(input, i)
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    out
+}
+
+/// Redacts private filesystem roots and an optional repo prefix for safe public sharing.
+pub fn redact_for_public(text: str, repo_root: str) -> str {
+    let s = text.clone()
+    if !repo_root.is_empty() && repo_root != "." && repo_root != "/" {
+        s = s.replace(repo_root, "<repo>")
+    }
+    s = redact_prefixed_seg(s, "/home/", "~")
+    s = redact_prefixed_seg(s, "/Users/", "~")
+    s = redact_prefixed_seg(s, "/mnt/", "<mount>")
+    s = redact_prefixed_seg(s, "/var/folders/", "<tmp>")
+    s
+}
+
+priv fn sanitize_version_opt(opt: Option<str>) -> Option<str> {
+    let .Some(v) = opt else { return .None }
+    let vr: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(v)
+    if (vr) is Result.Ok(_) { .Some(v.clone()) } else { .Some("unknown") }
+}
+
+priv fn sanitize_packet_code(code: str) -> str {
+    match code {
+        "cap_widening_required" => "cap_widening_required"
+        "check_failed" => "check_failed"
+        "test_failed" => "test_failed"
+        "lint_failed" => "lint_failed"
+        "view_escapes" => "view_escapes"
+        "type_mismatch" => "type_mismatch"
+        "unbound_name" => "unbound_name"
+        "workspace_refused" => "workspace_refused"
+        "discover_failed" => "discover_failed"
+        "read_failed" => "read_failed"
+        "resolve_failed" => "resolve_failed"
+        "local_git_disallowed" => "local_git_disallowed"
+        "local_git_malformed" => "local_git_malformed"
+        "local_git_probe_failed" => "local_git_probe_failed"
+        "coupled_git_hash" => "coupled_git_hash"
+        "lockfile_invalid" => "lockfile_invalid"
+        "wrapper_invalid" => "wrapper_invalid"
+        "migrations_missing" => "migrations_missing"
+        "std_store_invalid" => "std_store_invalid"
+        "pkg_update_failed" => "pkg_update_failed"
+        "rewrite_failed" => "rewrite_failed"
+        "dirty_working_tree" => "dirty_working_tree"
+        "manifest_unpinned" => "manifest_unpinned"
+        "pin_mismatch" => "pin_mismatch"
+        "unsupported_target" => "unsupported_target"
+        "ratchet_unavailable" => "ratchet_unavailable"
+        "ratchet_failed" => "ratchet_failed"
+        "manifest_failed" => "manifest_failed"
+        "journal_commit_failed" => "journal_commit_failed"
+        "undo_conflict" => "undo_conflict"
+        "artifact_write_failed" => "artifact_write_failed"
+        "preview_cleanup_failed" => "preview_cleanup_failed"
+        "preflight_failed" => "preflight_failed"
+        "error" => "error"
+        "unknown" => "unknown"
+        _ => "diagnostic"
+    }
+}
+
+priv fn sanitize_stage_name(st: str) -> str {
+    match st {
+        "preflight" => "preflight"
+        "snapshot" => "snapshot"
+        "manifest" => "manifest"
+        "pkg_update" => "pkg_update"
+        "pkg_update_preview" => "pkg_update_preview"
+        "legacy_codemod" => "legacy_codemod"
+        "legacy_codemod_preview" => "legacy_codemod_preview"
+        "rewrite" => "rewrite"
+        "rewrite_preview" => "rewrite_preview"
+        "preview_cleanup" => "preview_cleanup"
+        "cap_gate" => "cap_gate"
+        "check" => "check"
+        "lint" => "lint"
+        "test" => "test"
+        "ratchet" => "ratchet"
+        "journal_commit" => "journal_commit"
+        "rollback" => "rollback"
+        "undo" => "undo"
+        "emit_packets" => "emit_packets"
+        "write_card" => "write_card"
+        "write_report" => "write_report"
+        "artifact_rollback" => "artifact_rollback"
+        _ => "stage"
+    }
+}
+
+priv fn sanitize_stage_status(st: str) -> str {
+    match st {
+        "ok" => "ok"
+        "pass" => "pass"
+        "fail" => "fail"
+        "skipped" => "skipped"
+        "unavailable" => "unavailable"
+        _ => "unknown"
+    }
+}
+
+priv fn sanitize_edit_rule(rule: str) -> str {
+    match rule {
+        "set_toolchain" => "set_toolchain"
+        "insert_toolchain" => "insert_toolchain"
+        "refresh_git_pin" => "refresh_git_pin"
+        "legacy_impl_visibility" => "legacy_impl_visibility"
+        "add_grant_source" => "add_grant_source"
+        "bsqlite_random_cap" => "bsqlite_random_cap"
+        "sql_sqlite_random_cap" => "sql_sqlite_random_cap"
+        "crypto_awslc_random_cap" => "crypto_awslc_random_cap"
+        "add_dep_cap" => "add_dep_cap"
+        "add_grant_cap" => "add_grant_cap"
+        _ => {
+            if rule.starts_with("add_dep_cap:") { "add_dep_cap" }
+            else if rule.starts_with("add_grant_cap:") { "add_grant_cap" }
+            else if rule.starts_with("legacy_syntax:") { "legacy_syntax" }
+            else { "manifest_edit" }
+        }
+    }
+}
+
+priv fn sanitize_packet_rule(rule: str) -> str {
+    match rule {
+        "manifest_cap_monotonicity" => "manifest_cap_monotonicity"
+        "local_git_dependency_policy" => "local_git_dependency_policy"
+        "local_git_url_validation" => "local_git_url_validation"
+        "local_git_head_resolution" => "local_git_head_resolution"
+        "coupled_git_rev_hash" => "coupled_git_rev_hash"
+        "lockfile_parse" => "lockfile_parse"
+        "wrapper_doctor_validation" => "wrapper_doctor_validation"
+        "rewrite_migrations_dir" => "rewrite_migrations_dir"
+        "toolchain_std_store_pairing" => "toolchain_std_store_pairing"
+        "toolchain_stdlib_pairing" => "toolchain_stdlib_pairing"
+        "unbound_name" => "unbound_name"
+        "lockfile_out_of_date" => "lockfile_out_of_date"
+        "pkg_update_failed" => "pkg_update_failed"
+        "stale_local_git_pins" => "stale_local_git_pins"
+        "blood_lint_gate" => "blood_lint_gate"
+        "blood_test_gate" => "blood_test_gate"
+        "blood_check_timeout" => "blood_check_timeout"
+        "blood_check_truncated" => "blood_check_truncated"
+        "blood_check_spawn" => "blood_check_spawn"
+        "blood_lint_spawn" => "blood_lint_spawn"
+        "blood_test_timeout" => "blood_test_timeout"
+        "blood_test_spawn" => "blood_test_spawn"
+        "verify_scratch_db" => "verify_scratch_db"
+        "blood_0_0_29_impl_visibility" => "blood_0_0_29_impl_visibility"
+        "blood_0_0_29_sealed_attr" => "blood_0_0_29_sealed_attr"
+        "blood_0_0_29_os_libc_effect" => "blood_0_0_29_os_libc_effect"
+        "blood_0_0_29_tls_open_client_groups" => "blood_0_0_29_tls_open_client_groups"
+        "blood_0_0_29_yaml_doc_parse" => "blood_0_0_29_yaml_doc_parse"
+        "blood_0_0_29_parquet_col_stats" => "blood_0_0_29_parquet_col_stats"
+        "blood_0_0_29_missing_ui_tokens" => "blood_0_0_29_missing_ui_tokens"
+        "blood_immutable_borrow_mutation" => "blood_immutable_borrow_mutation"
+        "blood_sealed_field_access" => "blood_sealed_field_access"
+        "blood_unreachable_catch_arm" => "blood_unreachable_catch_arm"
+        "blood_0_0_30_lent_local_rebind" => "blood_0_0_30_lent_local_rebind"
+        "compiler_diagnostic" => "compiler_diagnostic"
+        "git_clean_working_tree" => "git_clean_working_tree"
+        "manifest_toolchain_required" => "manifest_toolchain_required"
+        "compiler_discovery" => "compiler_discovery"
+        "semver_validation" => "semver_validation"
+        "compiler_version_match" => "compiler_version_match"
+        "monotonic_upgrade_only" => "monotonic_upgrade_only"
+        "preview_workspace_alloc" => "preview_workspace_alloc"
+        "preview_workspace_copy" => "preview_workspace_copy"
+        "preview_manifest_write" => "preview_manifest_write"
+        "preview_cleanup" => "preview_cleanup"
+        "ratchet_baseline_required" => "ratchet_baseline_required"
+        "ratchet_regression_gate" => "ratchet_regression_gate"
+        "manifest_ast_patch" => "manifest_ast_patch"
+        "manifest_mode_read" => "manifest_mode_read"
+        "manifest_write" => "manifest_write"
+        "manifest_parse" => "manifest_parse"
+        "tx_journal_snapshot" => "tx_journal_snapshot"
+        "tx_journal_commit" => "tx_journal_commit"
+        "tx_journal_undo" => "tx_journal_undo"
+        "tx_journal_undo_conflict" => "tx_journal_undo_conflict"
+        "artifact_write" => "artifact_write"
+        _ => "diagnostic_rule"
+    }
+}
+
+priv fn sanitize_rollback_status(rs: str) -> str {
+    match rs {
+        "not_needed" => "not_needed"
+        "ok" => "ok"
+        "incomplete" => "incomplete"
+        _ => "not_needed"
+    }
+}
+
+priv fn sanitize_toolchain_variant(tv: Option<str>) -> Option<str> {
+    let .Some(v) = tv else { return .None }
+    match v {
+        "stock" => .Some("stock")
+        "fork" => .Some("fork")
+        "wrapper:stock" => .Some("wrapper:stock")
+        "wrapper:fork" => .Some("wrapper:fork")
+        "wrapper:invalid" => .Some("wrapper:invalid")
+        _ => .Some("unknown")
+    }
+}
+
+priv fn sanitize_inventory_public(
+    inv_opt: Option<transfusion.workspace_env.WorkspaceInventory>,
+) -> Option<transfusion.workspace_env.WorkspaceInventory> {
+    let .Some(inv) = inv_opt else { return .None }
+    let safe_kind = match inv.toolchain.kind {
+        "stock" => "stock"
+        "fork" => "fork"
+        "wrapper" => "wrapper"
+        _ => "unknown"
+    }
+    let safe_variant = sanitize_toolchain_variant(.Some(inv.toolchain.variant.clone())) ?? "unknown"
+    let safe_migs_mode = match inv.toolchain.migrations_mode {
+        "bundled" => "bundled"
+        "rules_dir" => "rules_dir"
+        "missing" => "missing"
+        _ => "missing"
+    }
+    let safe_std_src = match inv.toolchain.std_store_source {
+        "bundled" => "bundled"
+        "explicit" => "explicit"
+        "wrapper" => "wrapper"
+        "env" => "env"
+        "sibling" => "sibling"
+        _ => "unknown"
+    }
+    .Some(transfusion.workspace_env.WorkspaceInventory {
+        manifest_kind: sanitize_manifest_kind(inv.manifest_kind),
+        member_count: inv.member_count,
+        local_git_deps: [],
+        local_git_count: inv.local_git_count,
+        stale_pin_count: inv.stale_pin_count,
+        has_local_git: inv.has_local_git,
+        allow_local_git: inv.allow_local_git,
+        toolchain: transfusion.workspace_env.ToolchainInfo {
+            requested: "redacted",
+            resolved: "redacted",
+            kind: safe_kind,
+            variant: safe_variant,
+            underlying: .None,
+            std_store: .None,
+            std_store_source: safe_std_src,
+            migrations_dir: .None,
+            migrations_mode: safe_migs_mode,
+            version: sanitize_version_opt(inv.toolchain.version),
+        },
+    })
+}
+
+priv fn sanitize_cap_impact(imp: str) -> str {
+    match imp {
+        "none" => "none"
+        "widening" => "widening"
+        "effect:std.os.Libc" => "effect:std.os.Libc"
+        _ => "restricted"
+    }
+}
+
+priv fn sanitize_alerts(alerts: [transfusion.packs.BehaviorAlert]) -> Vec<transfusion.packs.BehaviorAlert> {
+    let catalog = transfusion.packs.behavior_catalog()
+    let out: Vec<transfusion.packs.BehaviorAlert> = []
+    for a in alerts {
+        for c in catalog {
+            if c.id == a.id {
+                out.push(c.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn sanitize_command(cmd: str) -> str {
+    match cmd {
+        "up" => "up"
+        "plan" => "plan"
+        "verify" => "verify"
+        "undo" => "undo"
+        "card" => "card"
+        _ => "unknown"
+    }
+}
+
+priv fn sanitize_manifest_kind(kind: str) -> str {
+    match kind {
+        "workspace" => "workspace"
+        "package" => "package"
+        _ => "unknown"
+    }
+}
+
+priv fn sanitize_status(st: str) -> str {
+    match st {
+        "upgraded" => "upgraded"
+        "verified" => "verified"
+        "ready" => "ready"
+        "already_current" => "already_current"
+        "undone" => "undone"
+        "rolled_back" => "rolled_back"
+        "rollback_incomplete" => "rollback_incomplete"
+        "failed" => "failed"
+        "pin_mismatch" => "pin_mismatch"
+        "unpinned" => "unpinned"
+        "unsupported" => "unsupported"
+        _ => "failed"
+    }
+}
+
+priv fn sanitize_packet_category(cat: str) -> str {
+    match cat {
+        "impl_visibility" => "impl_visibility"
+        "cap_widening_required" => "cap_widening_required"
+        "libc_effect_required" => "libc_effect_required"
+        "signature_mismatch" => "signature_mismatch"
+        "borrow_escape" => "borrow_escape"
+        "sealed_attr" => "sealed_attr"
+        "local_git_policy" => "local_git_policy"
+        "toolchain_config" => "toolchain_config"
+        "stdlib_mismatch" => "stdlib_mismatch"
+        "pkg_update" => "pkg_update"
+        "preflight" => "preflight"
+        "lint_error" => "lint_error"
+        "test_error" => "test_error"
+        "rewrite_error" => "rewrite_error"
+        "ratchet_error" => "ratchet_error"
+        "compile_error" => "compile_error"
+        _ => "compile_error"
+    }
+}
+
+priv fn sanitize_packet_id(_id: str) -> str {
+    "redacted"
+}
+
+/// Strict allowlist-based public projection: strips raw paths, compiler messages,
+/// arbitrary JSON strings, and unverified stage/edit/rule/alert/code/version/status/category/id text.
+pub fn sanitize_report_public(report: UpgradeReport) -> UpgradeReport {
+    let stages: Vec<StageResult> = []
+    for st in report.stages {
+        let safe_st = sanitize_stage_status(st.status)
+        stages.push(StageResult {
+            name: sanitize_stage_name(st.name),
+            status: safe_st.clone(),
+            duration_ms: st.duration_ms,
+            detail: safe_st,
+        })
+    }
+    let edits: Vec<PlannedEditSummary> = []
+    for e in report.planned_edits {
+        let safe_rule = sanitize_edit_rule(e.rule)
+        edits.push(PlannedEditSummary {
+            path: "manifest",
+            rule: safe_rule.clone(),
+            summary: safe_rule,
+        })
+    }
+    let rb_errs: Vec<str> = []
+    if report.rollback_errors.len() > 0 {
+        rb_errs.push("${report.rollback_errors.len()} rollback error(s) omitted")
+    }
+    let packets: Vec<transfusion.fix_packets.FixPacket> = []
+    for p in report.fix_packets {
+        let safe_cat = sanitize_packet_category(p.category)
+        packets.push(transfusion.fix_packets.FixPacket {
+            schema_version: p.schema_version,
+            packet_id: sanitize_packet_id(p.packet_id),
+            category: safe_cat.clone(),
+            code: sanitize_packet_code(p.code),
+            file: .None,
+            line: .None,
+            col: .None,
+            message: safe_cat,
+            rule: sanitize_packet_rule(p.rule),
+            suggestion: "run locally to inspect details",
+            cap_impact: sanitize_cap_impact(p.cap_impact),
+            verify_cmd: "transfusion verify .",
+        })
+    }
+    let safe_failed_stage: Option<str> = match report.failed_stage {
+        .Some(fs) => .Some(sanitize_stage_name(fs))
+        .None => .None
+    }
+    UpgradeReport {
+        schema_version: report.schema_version,
+        command: sanitize_command(report.command),
+        ok: report.ok,
+        migration_ok: report.migration_ok,
+        failed_stage: safe_failed_stage,
+        rollback_status: sanitize_rollback_status(report.rollback_status),
+        status: sanitize_status(report.status),
+        repo: "repo",
+        from: sanitize_version_opt(report.from),
+        to: sanitize_version_opt(report.to),
+        blood: .None,
+        toolchain_variant: sanitize_toolchain_variant(report.toolchain_variant),
+        manifest_kind: sanitize_manifest_kind(report.manifest_kind),
+        workspace_inventory: sanitize_inventory_public(report.workspace_inventory),
+        stages,
+        planned_edits: edits,
+        rewrite_iterations: report.rewrite_iterations,
+        rewrite_summary: .None,
+        check_ok: report.check_ok,
+        lint_ok: report.lint_ok,
+        lint_errors: report.lint_errors,
+        lint_warnings: report.lint_warnings,
+        tests_ok: report.tests_ok,
+        rolled_back: report.rolled_back,
+        rollback_errors: rb_errs,
+        journal_path: .None,
+        behavior_alerts: sanitize_alerts(report.behavior_alerts.view_of()),
+        fix_packets: packets,
+        ratchet: report.ratchet.clone(),
+    }
+}
+
+priv fn fmt_pct_opt(opt: Option<f64>) -> str {
+    match opt {
+        .Some(v) => {
+            let s = ""
+            std.text.push_f64(mut s, v, 1)
+            if v >= 0.0 { "+${s}%" } else { "${s}%" }
+        }
+        .None => "n/a"
+    }
+}
+
+priv fn truncate_ascii(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len <= 3 { let v: view str = s[0..max_len]; return v.to_owned() }
+    let end = max_len - 3
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    let v: view str = s[0..end]
+    "${v.to_owned()}..."
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let t = truncate_ascii(s, width)
+    let out = t.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn status_label(status: str) -> str {
+    match status {
+        "upgraded" => "UPGRADED"
+        "already_current" => "CURRENT"
+        "ready" => "READY"
+        "verified" => "VERIFIED"
+        "undone" => "UNDONE"
+        "rolled_back" => "ROLLED BACK"
+        "rollback_incomplete" => "ROLLBACK ERR"
+        "pin_mismatch" => "PIN MISMATCH"
+        "unpinned" => "UNPINNED"
+        "unsupported" => "UNSUPPORTED"
+        _ => "FAILED"
+    }
+}
+
+priv fn status_color(status: str, ok: bool) -> str {
+    if status == "rolled_back" || status == "rollback_incomplete" || status == "failed" || status == "pin_mismatch" {
+        return "#EF4444"
+    }
+    if status == "ready" || status == "already_current" {
+        return "#38BDF8"
+    }
+    if status == "unpinned" || status == "unsupported" {
+        return "#F59E0B"
+    }
+    if ok { "#22C55E" } else { "#EF4444" }
+}
+
+priv fn failed_stage_headline(r: UpgradeReport) -> Option<str> {
+    if r.migration_ok && r.ok { return .None }
+    let stage = match r.failed_stage {
+        .Some(fs) => fs.clone()
+        .None => {
+            let found: Option<str> = .None
+            for st in r.stages {
+                if st.status == "fail" || st.status == "unavailable" {
+                    found = .Some(st.name.clone())
+                    break
+                }
+            }
+            found ?? r.status.clone()
+        }
+    }
+    if r.rollback_status == "ok" || r.rolled_back {
+        .Some("FAILED AT ${stage} (ROLLED BACK CLEANLY)")
+    } else if r.rollback_status == "incomplete" || r.status == "rollback_incomplete" {
+        .Some("FAILED AT ${stage} (ROLLBACK INCOMPLETE)")
+    } else {
+        .Some("FAILED AT ${stage}")
+    }
+}
+
+/// Renders an 80-column terminal Upgrade Card (strictly ASCII box borders, no em/en dashes).
+pub fn render_terminal_card(report: UpgradeReport, public_mode: bool) -> str {
+    let r = if public_mode { sanitize_report_public(report) } else { report }
+    let from_s = r.from ?? "?"
+    let to_s = r.to ?? "?"
+    let badge = status_label(r.status)
+    let border = "+------------------------------------------------------------------------------+\n"
+    let out = border.clone()
+    out.push("| ${pad_right("transfusion ${r.command} | ${r.repo}", 56)} ${pad_right(badge, 19)} |\n")
+    let var_s = if (r.toolchain_variant) is .Some(tv) { "   variant: ${tv}" } else { "" }
+    out.push("| ${pad_right("toolchain: ${from_s} -> ${to_s}   manifest: ${r.manifest_kind}${var_s}", 76)} |\n")
+    if (failed_stage_headline(r)) is .Some(hl) {
+        out.push("| ${pad_right(hl, 76)} |\n")
+    }
+    out.push(border)
+    let check_s = match r.check_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let lint_s = match r.lint_ok { .Some(true) => "PASS (${r.lint_warnings}w)", .Some(false) => "FAIL (${r.lint_errors}e/${r.lint_warnings}w)", .None => "N/A" }
+    let test_s = match r.tests_ok {
+        .Some(true) => "PASS"
+        .Some(false) => "FAIL"
+        .None => "N/A"
+    }
+    let rb_s = match r.rollback_status {
+        "ok" => "CLEAN"
+        "incomplete" => "INCOMPLETE"
+        _ => if r.rolled_back { "CLEAN" } else { "NONE" }
+    }
+    out.push("| ${pad_right("CHECK: ${check_s}", 18)} ${pad_right("LINT: ${lint_s}", 22)} ${pad_right("TEST: ${test_s}", 16)} ${pad_right("ROLLBACK: ${rb_s}", 17)} |\n")
+    if (r.ratchet) is .Some(rt) {
+        let line = "RATCHET: size ${fmt_pct_opt(rt.size_delta_pct)} (${rt.old_bytes}B->${rt.new_bytes}B) lat ${fmt_pct_opt(rt.latency_delta_pct)} (${rt.old_median_us}us->${rt.new_median_us}us) stderr=${rt.stderr_match}"
+        out.push("| ${pad_right(line, 76)} |\n")
+    }
+    if r.planned_edits.len() > 0 {
+        out.push("| ${pad_right("edits: ${r.planned_edits.len()}  rewrite_iters: ${r.rewrite_iterations}", 76)} |\n")
+    }
+    if r.behavior_alerts.len() > 0 {
+        out.push(border)
+        out.push("| ${pad_right("SILENT BEHAVIOR ALERTS (${r.behavior_alerts.len()})", 76)} |\n")
+        let lim = if r.behavior_alerts.len() < 4 { r.behavior_alerts.len() } else { 4 }
+        for i in 0u64..lim {
+            let a = r.behavior_alerts[i]
+            out.push("| ${pad_right("- [${a.dep}] ${a.title}", 76)} |\n")
+        }
+    }
+    if r.fix_packets.len() > 0 {
+        out.push(border)
+        out.push("| ${pad_right("FIX PACKETS (${r.fix_packets.len()})", 76)} |\n")
+        let lim = if r.fix_packets.len() < 4 { r.fix_packets.len() } else { 4 }
+        for i in 0u64..lim {
+            let p = r.fix_packets[i]
+            out.push("| ${pad_right("- [${p.category}] ${p.code}: ${p.message}", 76)} |\n")
+        }
+    }
+    out.push(border)
+    out
+}
+
+/// Renders a GitHub-Flavored Markdown PR summary table.
+pub fn render_markdown(report: UpgradeReport, public_mode: bool) -> str {
+    let r = if public_mode { sanitize_report_public(report) } else { report }
+    let from_s = r.from ?? "?"
+    let to_s = r.to ?? "?"
+    let test_s = match r.tests_ok {
+        .Some(true) => "PASS"
+        .Some(false) => "FAIL"
+        .None => "N/A"
+    }
+    let out = "### Blood Upgrade Card: `${r.repo}` (`${from_s}` -> `${to_s}`)\n\n"
+    out.push("| Field | Value |\n")
+    out.push("|---|---|\n")
+    out.push("| Status | **${status_label(r.status)}** (`${r.status}`) |\n")
+    out.push("| Migration OK | ${if r.migration_ok { "yes" } else { "no" }} |\n")
+    if (r.failed_stage) is .Some(fs) {
+        out.push("| Failed stage | `${fs}` |\n")
+    }
+    out.push("| Rollback | `${r.rollback_status}` (rolled_back=${if r.rolled_back { "yes" } else { "no" }}) |\n")
+    if (r.toolchain_variant) is .Some(tv) {
+        out.push("| Toolchain variant | `${tv}` |\n")
+    }
+    out.push("| Manifest | `${r.manifest_kind}` |\n")
+    out.push("| Check | ${match r.check_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }} |\n")
+    out.push("| Lint | ${match r.lint_ok { .Some(true) => "PASS (${r.lint_errors} errors, ${r.lint_warnings} warnings)", .Some(false) => "FAIL (${r.lint_errors} errors, ${r.lint_warnings} warnings)", .None => "N/A" }} |\n")
+    out.push("| Tests | ${test_s} |\n")
+    if (r.ratchet) is .Some(rt) {
+        out.push("| Binary size | `${rt.old_bytes}` B -> `${rt.new_bytes}` B (${fmt_pct_opt(rt.size_delta_pct)}) |\n")
+        out.push("| Median latency | `${rt.old_median_us}` us -> `${rt.new_median_us}` us (${fmt_pct_opt(rt.latency_delta_pct)}) |\n")
+        out.push("| IQR (old / new) | `${rt.old_iqr_us}` us / `${rt.new_iqr_us}` us |\n")
+        out.push("| Stderr parity | ${if rt.stderr_match { "match" } else { "mismatch" }} |\n")
+    }
+    if r.behavior_alerts.len() > 0 {
+        out.push("\n#### Silent Behavior Alerts\n\n")
+        for a in r.behavior_alerts {
+            out.push("- **${a.dep}** (${a.severity}, since `${a.since}`): ${a.title} - ${a.action}\n")
+        }
+    }
+    if r.fix_packets.len() > 0 {
+        out.push("\n#### Fix Packets\n\n")
+        for p in r.fix_packets {
+            let loc = if (p.file) is .Some(f) {
+                if (p.line) is .Some(ln) { "`${f}:${ln}` " } else { "`${f}` " }
+            } else { "" }
+            out.push("- `${p.packet_id}` **${p.category}** ${loc}${p.message}\n")
+        }
+    }
+    out
+}
+
+/// Renders a static, zero-script, XML-escaped 1200x630 SVG Upgrade Card.
+pub fn render_svg_card(report: UpgradeReport, public_mode: bool) -> str {
+    let r = if public_mode { sanitize_report_public(report) } else { report }
+    let accent = status_color(r.status, r.ok)
+    let badge = xml_escape(status_label(r.status))
+    let repo_x = xml_escape(truncate_ascii(r.repo, 40))
+    let from_x = xml_escape(r.from ?? "?")
+    let to_x = xml_escape(r.to ?? "?")
+    let check_s = match r.check_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let check_c = match r.check_ok { .Some(true) => "#22C55E", .Some(false) => "#EF4444", .None => "#94A3B8" }
+    let lint_s = match r.lint_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let lint_c = match r.lint_ok { .Some(true) => "#22C55E", .Some(false) => "#EF4444", .None => "#94A3B8" }
+    let lint_sub = xml_escape("${r.lint_errors} err / ${r.lint_warnings} warn")
+    let test_s = match r.tests_ok {
+        .Some(true) => "PASS"
+        .Some(false) => "FAIL"
+        .None => "N/A"
+    }
+    let test_c = match r.tests_ok {
+        .Some(true) => "#22C55E"
+        .Some(false) => "#EF4444"
+        .None => "#94A3B8"
+    }
+    let fourth_title = if r.rolled_back || r.rollback_status != "not_needed" { "ROLLBACK" } else { "ALERTS" }
+    let fourth_val = if r.rollback_status == "incomplete" || r.status == "rollback_incomplete" {
+        "INCOMPLETE"
+    } else if r.rolled_back || r.rollback_status == "ok" {
+        "CLEAN"
+    } else {
+        "${r.behavior_alerts.len()}"
+    }
+    let fourth_c = if r.rollback_status == "incomplete" || r.status == "rollback_incomplete" {
+        "#EF4444"
+    } else if r.rolled_back || r.rollback_status == "ok" {
+        "#F59E0B"
+    } else if r.behavior_alerts.len() > 0 {
+        "#F59E0B"
+    } else {
+        "#22C55E"
+    }
+    let fourth_sub = if (r.failed_stage) is .Some(fs) {
+        xml_escape("at ${fs}")
+    } else if r.rolled_back {
+        "atomic restore"
+    } else {
+        xml_escape("${r.fix_packets.len()} packet(s)")
+    }
+
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\" role=\"img\" aria-label=\"Transfusion: Verified Blood Upgrade Card\">\n"
+    svg.push("  <rect width=\"1200\" height=\"630\" fill=\"#0B0E14\"/>\n")
+    svg.push("  <rect x=\"36\" y=\"36\" width=\"1128\" height=\"558\" rx=\"20\" fill=\"#121722\" stroke=\"#263042\" stroke-width=\"2\"/>\n")
+    svg.push("  <rect x=\"36\" y=\"36\" width=\"1128\" height=\"6\" rx=\"3\" fill=\"${accent}\"/>\n")
+    svg.push("  <text x=\"80\" y=\"100\" fill=\"#F8FAFC\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\" font-size=\"28\" font-weight=\"700\" letter-spacing=\"0.5\">Transfusion</text>\n")
+    svg.push("  <text x=\"80\" y=\"124\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\" letter-spacing=\"1\">Verified Blood Upgrade Card</text>\n")
+    svg.push("  <rect x=\"890\" y=\"76\" width=\"230\" height=\"46\" rx=\"23\" fill=\"#1B2230\" stroke=\"${accent}\" stroke-width=\"2\"/>\n")
+    svg.push("  <text x=\"1005\" y=\"106\" text-anchor=\"middle\" fill=\"${accent}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"18\" font-weight=\"700\">${badge}</text>\n")
+    svg.push("  <text x=\"80\" y=\"178\" fill=\"#F8FAFC\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\" font-size=\"44\" font-weight=\"700\">${repo_x}</text>\n")
+    svg.push("  <text x=\"80\" y=\"230\" fill=\"#CBD5E1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"30\">${from_x} -&gt; ${to_x}</text>\n")
+    let var_meta = if (r.toolchain_variant) is .Some(tv) { " | variant: ${tv}" } else { "" }
+    svg.push("  <text x=\"360\" y=\"228\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"18\">manifest: ${xml_escape(r.manifest_kind)} | cmd: ${xml_escape(r.command)}${xml_escape(var_meta)}</text>\n")
+
+    // Four gate summary tiles.
+    svg.push("  <rect x=\"80\" y=\"274\" width=\"244\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"106\" y=\"308\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">CHECK</text>\n")
+    svg.push("  <text x=\"106\" y=\"356\" fill=\"${check_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"32\" font-weight=\"700\">${check_s}</text>\n")
+
+    svg.push("  <rect x=\"348\" y=\"274\" width=\"244\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"374\" y=\"308\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">LINT</text>\n")
+    svg.push("  <text x=\"374\" y=\"356\" fill=\"${lint_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"32\" font-weight=\"700\">${lint_s}</text>\n")
+    svg.push("  <text x=\"374\" y=\"378\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${lint_sub}</text>\n")
+
+    svg.push("  <rect x=\"616\" y=\"274\" width=\"244\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"642\" y=\"308\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">TEST</text>\n")
+    svg.push("  <text x=\"642\" y=\"356\" fill=\"${test_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"32\" font-weight=\"700\">${test_s}</text>\n")
+
+    svg.push("  <rect x=\"884\" y=\"274\" width=\"236\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"910\" y=\"308\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">${fourth_title}</text>\n")
+    svg.push("  <text x=\"910\" y=\"356\" fill=\"${fourth_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"28\" font-weight=\"700\">${xml_escape(fourth_val)}</text>\n")
+    svg.push("  <text x=\"910\" y=\"378\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${fourth_sub}</text>\n")
+
+    // Lower detail panel: failed stage banner, ratchet, or top alerts/packets.
+    svg.push("  <rect x=\"80\" y=\"420\" width=\"1040\" height=\"118\" rx=\"12\" fill=\"#0F141E\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    if (failed_stage_headline(r)) is .Some(hl) {
+        let l1 = xml_escape(truncate_ascii(hl, 76))
+        let l2 = if r.fix_packets.len() > 0 {
+            let p0 = r.fix_packets[0]
+            xml_escape(truncate_ascii("Packets: ${r.fix_packets.len()} | [${p0.category}] ${p0.code}: ${p0.message}", 92))
+        } else {
+            xml_escape("Packets: 0 | status: ${r.status} | rollback: ${r.rollback_status}")
+        }
+        svg.push("  <text x=\"106\" y=\"468\" fill=\"#F87171\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"20\" font-weight=\"700\">${l1}</text>\n")
+        svg.push("  <text x=\"106\" y=\"506\" fill=\"#CBD5E1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"16\">${l2}</text>\n")
+    } else if (r.ratchet) is .Some(rt) {
+        let rt_line = xml_escape("ABBA RATCHET | size: ${rt.old_bytes}B -> ${rt.new_bytes}B (${fmt_pct_opt(rt.size_delta_pct)}) | latency: ${rt.old_median_us}us -> ${rt.new_median_us}us (${fmt_pct_opt(rt.latency_delta_pct)})")
+        let rt_sub = xml_escape("IQR: ${rt.old_iqr_us}us / ${rt.new_iqr_us}us | stderr parity: ${if rt.stderr_match { "ok" } else { "mismatch" }} | ok: ${rt.ok}")
+        svg.push("  <text x=\"106\" y=\"468\" fill=\"#E2E8F0\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"19\">${rt_line}</text>\n")
+        svg.push("  <text x=\"106\" y=\"506\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"16\">${rt_sub}</text>\n")
+    } else if r.fix_packets.len() > 0 {
+        let p0 = r.fix_packets[0]
+        let l1 = xml_escape("FIX PACKETS (${r.fix_packets.len()}): [${p0.category}] ${p0.code}")
+        let l2 = xml_escape(truncate_ascii(p0.message, 86))
+        svg.push("  <text x=\"106\" y=\"468\" fill=\"#F87171\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"20\">${l1}</text>\n")
+        svg.push("  <text x=\"106\" y=\"506\" fill=\"#CBD5E1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"16\">${l2}</text>\n")
+    } else if r.behavior_alerts.len() > 0 {
+        let a0 = r.behavior_alerts[0]
+        let l1 = xml_escape("BEHAVIOR ALERTS (${r.behavior_alerts.len()}): [${a0.dep}] ${truncate_ascii(a0.title, 62)}")
+        let l2 = xml_escape(truncate_ascii(a0.action, 86))
+        svg.push("  <text x=\"106\" y=\"468\" fill=\"#FBBF24\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"20\">${l1}</text>\n")
+        svg.push("  <text x=\"106\" y=\"506\" fill=\"#CBD5E1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"16\">${l2}</text>\n")
+    } else {
+        let l1 = xml_escape("Edits: ${r.planned_edits.len()} | Rewrite iterations: ${r.rewrite_iterations} | Fix packets: 0 | Alerts: 0")
+        let l2 = xml_escape("Fail-closed manifest AST patcher + external rollback journal + isolated scratch --db")
+        svg.push("  <text x=\"106\" y=\"468\" fill=\"#E2E8F0\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"20\">${l1}</text>\n")
+        svg.push("  <text x=\"106\" y=\"506\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"16\">${l2}</text>\n")
+    }
+    svg.push("  <text x=\"80\" y=\"568\" fill=\"#475569\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">generated by transfusion 0.0.1 | static pure-Blood SVG</text>\n")
+    svg.push("</svg>\n")
+    svg
+}
+
+/// Encodes an `UpgradeReport` as pretty 2-space JSON (`schema_version: 1`).
+pub fn to_json(report: UpgradeReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "schema_version"); transfusion.json_emit.val_u64(mut b, report.schema_version); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "tool"); transfusion.json_emit.val_str(mut b, "transfusion"); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "command"); transfusion.json_emit.val_str(mut b, report.command); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, report.ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "migration_ok"); transfusion.json_emit.val_bool(mut b, report.migration_ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failed_stage"); transfusion.json_emit.val_opt_str(mut b, report.failed_stage); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rollback_status"); transfusion.json_emit.val_str(mut b, report.rollback_status); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "status"); transfusion.json_emit.val_str(mut b, report.status); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "repo"); transfusion.json_emit.val_str(mut b, report.repo); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "from"); transfusion.json_emit.val_opt_str(mut b, report.from); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "to"); transfusion.json_emit.val_opt_str(mut b, report.to); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "blood"); transfusion.json_emit.val_opt_str(mut b, report.blood); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "toolchain_variant"); transfusion.json_emit.val_opt_str(mut b, report.toolchain_variant); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "manifest_kind"); transfusion.json_emit.val_str(mut b, report.manifest_kind); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "workspace_inventory")
+    match report.workspace_inventory {
+        .None => b.push_str("null")
+        .Some(inv) => {
+            b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 2, "member_count"); transfusion.json_emit.val_u64(mut b, inv.member_count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "has_local_git"); transfusion.json_emit.val_bool(mut b, inv.has_local_git); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "allow_local_git"); transfusion.json_emit.val_bool(mut b, inv.allow_local_git); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "local_git_count"); transfusion.json_emit.val_u64(mut b, inv.local_git_count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "stale_pin_count"); transfusion.json_emit.val_u64(mut b, inv.stale_pin_count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "toolchain_kind"); transfusion.json_emit.val_str(mut b, inv.toolchain.kind); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "toolchain_variant"); transfusion.json_emit.val_str(mut b, inv.toolchain.variant); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "toolchain_version"); transfusion.json_emit.val_opt_str(mut b, inv.toolchain.version); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "underlying_compiler"); transfusion.json_emit.val_opt_str(mut b, inv.toolchain.underlying); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "std_store"); transfusion.json_emit.val_opt_str(mut b, inv.toolchain.std_store); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "std_store_source"); transfusion.json_emit.val_str(mut b, inv.toolchain.std_store_source); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "migrations_dir"); transfusion.json_emit.val_opt_str(mut b, inv.toolchain.migrations_dir); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "migrations_mode"); transfusion.json_emit.val_str(mut b, inv.toolchain.migrations_mode); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "local_git_deps")
+            if inv.local_git_deps.len() == 0 {
+                b.push_str("[]")
+            } else {
+                b.push_str("[\n")
+                for i in 0u64..inv.local_git_deps.len() {
+                    let d = inv.local_git_deps[i]
+                    transfusion.json_emit.indent(mut b, 3); b.push_str("{\n")
+                    transfusion.json_emit.key(mut b, 4, "name"); transfusion.json_emit.val_str(mut b, d.name); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "url"); transfusion.json_emit.val_str(mut b, d.url); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "repo_path"); transfusion.json_emit.val_str(mut b, d.repo_path); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "sub_path"); transfusion.json_emit.val_opt_str(mut b, d.sub_path); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "manifest"); transfusion.json_emit.val_str(mut b, d.manifest); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "transitive"); transfusion.json_emit.val_bool(mut b, d.transitive); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "via"); transfusion.json_emit.val_opt_str(mut b, d.via); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "rev"); transfusion.json_emit.val_opt_str(mut b, d.rev); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "head_rev"); transfusion.json_emit.val_opt_str(mut b, d.head_rev); transfusion.json_emit.end_field(mut b, true)
+                    transfusion.json_emit.key(mut b, 4, "stale"); transfusion.json_emit.val_bool(mut b, d.stale); transfusion.json_emit.end_field(mut b, false)
+                    transfusion.json_emit.indent(mut b, 3); b.push_str(if i + 1 < inv.local_git_deps.len() { "},\n" } else { "}\n" })
+                }
+                transfusion.json_emit.indent(mut b, 2); b.push_str("]")
+            }
+            transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 1); b.push_str("}")
+        }
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "stages")
+    if report.stages.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.stages.len() {
+            let st = report.stages[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "name"); transfusion.json_emit.val_str(mut b, st.name); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "status"); transfusion.json_emit.val_str(mut b, st.status); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "duration_ms"); transfusion.json_emit.val_u64(mut b, st.duration_ms); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "detail"); transfusion.json_emit.val_str(mut b, st.detail); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.stages.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "planned_edits")
+    if report.planned_edits.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.planned_edits.len() {
+            let e = report.planned_edits[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "path"); transfusion.json_emit.val_str(mut b, e.path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "rule"); transfusion.json_emit.val_str(mut b, e.rule); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "summary"); transfusion.json_emit.val_str(mut b, e.summary); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.planned_edits.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rewrite_iterations"); transfusion.json_emit.val_u64(mut b, report.rewrite_iterations); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rewrite_summary"); transfusion.json_emit.val_opt_str(mut b, report.rewrite_summary); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "check_ok")
+    match report.check_ok { .Some(v) => transfusion.json_emit.val_bool(mut b, v), .None => b.push_str("null") }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "lint_ok")
+    match report.lint_ok { .Some(v) => transfusion.json_emit.val_bool(mut b, v), .None => b.push_str("null") }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "lint_errors"); transfusion.json_emit.val_u64(mut b, report.lint_errors); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "lint_warnings"); transfusion.json_emit.val_u64(mut b, report.lint_warnings); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "tests_ok")
+    match report.tests_ok {
+        .Some(v) => transfusion.json_emit.val_bool(mut b, v)
+        .None => b.push_str("null")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rolled_back"); transfusion.json_emit.val_bool(mut b, report.rolled_back); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rollback_errors"); transfusion.json_emit.val_str_array(mut b, 1, report.rollback_errors.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "journal_path"); transfusion.json_emit.val_opt_str(mut b, report.journal_path); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "behavior_alerts")
+    if report.behavior_alerts.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.behavior_alerts.len() {
+            let a = report.behavior_alerts[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "id"); transfusion.json_emit.val_str(mut b, a.id); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "dep"); transfusion.json_emit.val_str(mut b, a.dep); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "since"); transfusion.json_emit.val_str(mut b, a.since); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "severity"); transfusion.json_emit.val_str(mut b, a.severity); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "title"); transfusion.json_emit.val_str(mut b, a.title); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "detail"); transfusion.json_emit.val_str(mut b, a.detail); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "action"); transfusion.json_emit.val_str(mut b, a.action); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "target_os"); transfusion.json_emit.val_opt_str(mut b, a.target_os); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.behavior_alerts.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "fix_packets")
+    if report.fix_packets.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.fix_packets.len() {
+            transfusion.fix_packets.push_packet_json(mut b, 2, report.fix_packets[i])
+            b.push_str(if i + 1 < report.fix_packets.len() { ",\n" } else { "\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "ratchet")
+    match report.ratchet {
+        .None => b.push_str("null")
+        .Some(rt) => {
+            b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 2, "ok"); transfusion.json_emit.val_bool(mut b, rt.ok); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "old_bytes"); transfusion.json_emit.val_u64(mut b, rt.old_bytes); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "new_bytes"); transfusion.json_emit.val_u64(mut b, rt.new_bytes); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "size_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, rt.size_delta_pct); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "old_median_us"); transfusion.json_emit.val_u64(mut b, rt.old_median_us); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "new_median_us"); transfusion.json_emit.val_u64(mut b, rt.new_median_us); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "latency_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, rt.latency_delta_pct); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "old_iqr_us"); transfusion.json_emit.val_u64(mut b, rt.old_iqr_us); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "new_iqr_us"); transfusion.json_emit.val_u64(mut b, rt.new_iqr_us); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 2, "stderr_match"); transfusion.json_emit.val_bool(mut b, rt.stderr_match); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 1); b.push_str("}")
+        }
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}
+
+priv fn j_field(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<u64> {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == key { return .Some(f.val) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn j_str(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<str> {
+    let .Some(i) = j_field(tree, obj_idx, key) else { return .None }
+    match tree.nodes[i] { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+priv fn j_bool(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<bool> {
+    let .Some(i) = j_field(tree, obj_idx, key) else { return .None }
+    match tree.nodes[i] { .Bool { value } => .Some(value), _ => .None }
+}
+
+priv fn j_u64(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<u64> {
+    let .Some(i) = j_field(tree, obj_idx, key) else { return .None }
+    match tree.nodes[i] {
+        .Number { norm } => transfusion.json_num.parse_canonical_u64(norm)
+        _ => .None
+    }
+}
+
+priv fn j_f64(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<f64> {
+    let .Some(i) = j_field(tree, obj_idx, key) else { return .None }
+    match tree.nodes[i] {
+        .Number { norm } => try { .Some(std.num.parse_f64(norm)?) } catch { Malformed { .. } => .None }
+        _ => .None
+    }
+}
+
+/// Strictly parses a saved `UpgradeReport` JSON string for offline `transfusion card` rendering.
+pub fn from_json(text: str) -> UpgradeReport fails { transfusion.util.MsgError } {
+    let tree = try { transfusion.json_strict.parse_strict_json(text)? } catch {
+        e => fail transfusion.util.MsgError { msg: "invalid report JSON: ${e.msg}" }
+    }
+    let root = tree.root
+    let alerts: Vec<transfusion.packs.BehaviorAlert> = []
+    if (j_field(tree, root, "behavior_alerts")) is .Some(ai) {
+        if (tree.nodes[ai]) is .Array { start, len } {
+            for k in 0u64..len {
+                let ei = tree.items[start + k]
+                alerts.push(transfusion.packs.BehaviorAlert {
+                    id: j_str(tree, ei, "id") ?? "",
+                    dep: j_str(tree, ei, "dep") ?? "",
+                    since: j_str(tree, ei, "since") ?? "",
+                    severity: j_str(tree, ei, "severity") ?? "info",
+                    title: j_str(tree, ei, "title") ?? "",
+                    detail: j_str(tree, ei, "detail") ?? "",
+                    action: j_str(tree, ei, "action") ?? "",
+                    target_os: j_str(tree, ei, "target_os"),
+                })
+            }
+        }
+    }
+    let packets: Vec<transfusion.fix_packets.FixPacket> = []
+    if (j_field(tree, root, "fix_packets")) is .Some(pi) {
+        if (tree.nodes[pi]) is .Array { start, len } {
+            for k in 0u64..len {
+                let ei = tree.items[start + k]
+                packets.push(transfusion.fix_packets.FixPacket {
+                    schema_version: j_u64(tree, ei, "schema_version") ?? 1,
+                    packet_id: j_str(tree, ei, "packet_id") ?? "",
+                    category: j_str(tree, ei, "category") ?? "compile_error",
+                    code: j_str(tree, ei, "code") ?? "unknown",
+                    file: j_str(tree, ei, "file"),
+                    line: j_u64(tree, ei, "line"),
+                    col: j_u64(tree, ei, "col"),
+                    message: j_str(tree, ei, "message") ?? "",
+                    rule: j_str(tree, ei, "rule") ?? "",
+                    suggestion: j_str(tree, ei, "suggestion") ?? "",
+                    cap_impact: j_str(tree, ei, "cap_impact") ?? "none",
+                    verify_cmd: j_str(tree, ei, "verify_cmd") ?? "transfusion verify .",
+                })
+            }
+        }
+    }
+    let ratchet: Option<RatchetSummary> = if (j_field(tree, root, "ratchet")) is .Some(ri) {
+        match tree.nodes[ri] {
+            .Object { .. } => .Some(RatchetSummary {
+                ok: j_bool(tree, ri, "ok") ?? false,
+                old_bytes: j_u64(tree, ri, "old_bytes") ?? 0,
+                new_bytes: j_u64(tree, ri, "new_bytes") ?? 0,
+                size_delta_pct: j_f64(tree, ri, "size_delta_pct"),
+                old_median_us: j_u64(tree, ri, "old_median_us") ?? 0,
+                new_median_us: j_u64(tree, ri, "new_median_us") ?? 0,
+                latency_delta_pct: j_f64(tree, ri, "latency_delta_pct"),
+                old_iqr_us: j_u64(tree, ri, "old_iqr_us") ?? 0,
+                new_iqr_us: j_u64(tree, ri, "new_iqr_us") ?? 0,
+                stderr_match: j_bool(tree, ri, "stderr_match") ?? true,
+            })
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let edits: Vec<PlannedEditSummary> = []
+    if (j_field(tree, root, "planned_edits")) is .Some(ei_arr) {
+        if (tree.nodes[ei_arr]) is .Array { start, len } {
+            for k in 0u64..len {
+                let ei = tree.items[start + k]
+                edits.push(PlannedEditSummary {
+                    path: j_str(tree, ei, "path") ?? "",
+                    rule: j_str(tree, ei, "rule") ?? "",
+                    summary: j_str(tree, ei, "summary") ?? "",
+                })
+            }
+        }
+    }
+    let parsed_stages: Vec<StageResult> = []
+    if (j_field(tree, root, "stages")) is .Some(si_arr) {
+        if (tree.nodes[si_arr]) is .Array { start, len } {
+            for k in 0u64..len {
+                let si = tree.items[start + k]
+                parsed_stages.push(StageResult {
+                    name: j_str(tree, si, "name") ?? "",
+                    status: j_str(tree, si, "status") ?? "",
+                    duration_ms: j_u64(tree, si, "duration_ms") ?? 0,
+                    detail: j_str(tree, si, "detail") ?? "",
+                })
+            }
+        }
+    }
+    let ok_val = j_bool(tree, root, "ok") ?? false
+    let status_val = j_str(tree, root, "status") ?? "failed"
+    let rolled_val = j_bool(tree, root, "rolled_back") ?? false
+    let mig_ok = j_bool(tree, root, "migration_ok") ?? ok_val
+    let fail_st: Option<str> = match j_field(tree, root, "failed_stage") {
+        .Some(fi) => match tree.nodes[fi] {
+            .Str { value } => .Some(value.clone())
+            _ => .None
+        }
+        .None => {
+            // Only infer failed_stage from stages on legacy v1.0/v1.1 JSON where key is absent.
+            let inf: Option<str> = .None
+            for st in parsed_stages {
+                if st.status == "fail" || st.status == "unavailable" {
+                    inf = .Some(st.name.clone())
+                    break
+                }
+            }
+            inf
+        }
+    }
+    let rb_st = j_str(tree, root, "rollback_status") ?? if status_val == "rollback_incomplete" {
+        "incomplete"
+    } else if rolled_val {
+        "ok"
+    } else {
+        "not_needed"
+    }
+    let rb_errors: Vec<str> = []
+    if (j_field(tree, root, "rollback_errors")) is .Some(re_i) {
+        if (tree.nodes[re_i]) is .Array { start, len } {
+            for k in 0u64..len {
+                let ei = tree.items[start + k]
+                if (tree.nodes[ei]) is .Str { value } {
+                    rb_errors.push(value.clone())
+                }
+            }
+        }
+    }
+    let manifest_kind_val = j_str(tree, root, "manifest_kind") ?? "none"
+    let blood_val = j_str(tree, root, "blood")
+    let to_val = j_str(tree, root, "to")
+    let workspace_inventory: Option<transfusion.workspace_env.WorkspaceInventory> = if (j_field(tree, root, "workspace_inventory")) is .Some(wi_i) {
+        match tree.nodes[wi_i] {
+            .Object { .. } => {
+                let lg_deps: Vec<transfusion.workspace_env.LocalGitDep> = []
+                if (j_field(tree, wi_i, "local_git_deps")) is .Some(di_arr) {
+                    if (tree.nodes[di_arr]) is .Array { start, len } {
+                        for k in 0u64..len {
+                            let di = tree.items[start + k]
+                            let d_url = j_str(tree, di, "url") ?? ""
+                            let d_rp = j_str(tree, di, "repo_path") ?? (transfusion.workspace_env.parse_file_url_path(d_url) ?? "")
+                            lg_deps.push(transfusion.workspace_env.LocalGitDep {
+                                name: j_str(tree, di, "name") ?? "",
+                                url: d_url,
+                                repo_path: d_rp,
+                                sub_path: j_str(tree, di, "sub_path"),
+                                rev: j_str(tree, di, "rev"),
+                                manifest: j_str(tree, di, "manifest") ?? "",
+                                transitive: j_bool(tree, di, "transitive") ?? false,
+                                via: j_str(tree, di, "via"),
+                                head_rev: j_str(tree, di, "head_rev"),
+                                stale: j_bool(tree, di, "stale") ?? false,
+                            })
+                        }
+                    }
+                }
+                let blood_s = blood_val.clone() ?? ""
+                let tc_ver: Option<str> = match j_field(tree, wi_i, "toolchain_version") {
+                    .Some(vi) => match tree.nodes[vi] {
+                        .Str { value } => .Some(value.clone())
+                        _ => .None
+                    }
+                    .None => to_val.clone()
+                }
+                let tc = transfusion.workspace_env.ToolchainInfo {
+                    requested: blood_s.clone(),
+                    resolved: blood_s,
+                    kind: j_str(tree, wi_i, "toolchain_kind") ?? "stock",
+                    variant: j_str(tree, wi_i, "toolchain_variant") ?? "stock",
+                    underlying: j_str(tree, wi_i, "underlying_compiler"),
+                    std_store: j_str(tree, wi_i, "std_store"),
+                    std_store_source: j_str(tree, wi_i, "std_store_source") ?? "bundled",
+                    migrations_dir: j_str(tree, wi_i, "migrations_dir"),
+                    migrations_mode: j_str(tree, wi_i, "migrations_mode") ?? "missing",
+                    version: tc_ver,
+                }
+                .Some(transfusion.workspace_env.WorkspaceInventory {
+                    manifest_kind: manifest_kind_val.clone(),
+                    member_count: j_u64(tree, wi_i, "member_count") ?? 0,
+                    local_git_count: j_u64(tree, wi_i, "local_git_count") ?? lg_deps.len(),
+                    local_git_deps: lg_deps,
+                    stale_pin_count: j_u64(tree, wi_i, "stale_pin_count") ?? 0,
+                    has_local_git: j_bool(tree, wi_i, "has_local_git") ?? false,
+                    allow_local_git: j_bool(tree, wi_i, "allow_local_git") ?? false,
+                    toolchain: tc,
+                })
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    UpgradeReport {
+        schema_version: j_u64(tree, root, "schema_version") ?? 1,
+        command: j_str(tree, root, "command") ?? "up",
+        ok: ok_val,
+        migration_ok: mig_ok,
+        failed_stage: fail_st,
+        rollback_status: rb_st,
+        status: status_val,
+        repo: j_str(tree, root, "repo") ?? "",
+        from: j_str(tree, root, "from"),
+        to: to_val,
+        blood: blood_val,
+        toolchain_variant: j_str(tree, root, "toolchain_variant"),
+        manifest_kind: manifest_kind_val,
+        workspace_inventory,
+        stages: parsed_stages,
+        planned_edits: edits,
+        rewrite_iterations: j_u64(tree, root, "rewrite_iterations") ?? 0,
+        rewrite_summary: j_str(tree, root, "rewrite_summary"),
+        check_ok: j_bool(tree, root, "check_ok"),
+        lint_ok: j_bool(tree, root, "lint_ok"),
+        lint_errors: j_u64(tree, root, "lint_errors") ?? 0,
+        lint_warnings: j_u64(tree, root, "lint_warnings") ?? 0,
+        tests_ok: j_bool(tree, root, "tests_ok"),
+        rolled_back: rolled_val,
+        rollback_errors: rb_errors,
+        journal_path: j_str(tree, root, "journal_path"),
+        behavior_alerts: alerts,
+        fix_packets: packets,
+        ratchet,
+    }
+}
+
+/// Summary data rendered by `render_port_svg` and `render_port_terminal`.
+pub struct PortCardData {
+    pub ok: bool,
+    pub status: str,
+    pub lang_label: str,
+    pub source_name: str,
+    pub pkg_name: str,
+    pub toolchain: str,
+    pub caps: Vec<str>,
+    pub iterations_used: u64,
+    pub max_iters: u64,
+    pub elapsed_ms: u64,
+    pub donor_bytes: u64,
+    pub blood_bytes: Option<u64>,
+    pub size_delta_pct: Option<f64>,
+    pub donor_median_us: Option<u64>,
+    pub blood_median_us: Option<u64>,
+    pub latency_delta_pct: Option<f64>,
+    pub speedup_x: Option<f64>,
+    pub parity_ok: Option<bool>,
+    pub exact_bytes_match: bool,
+    pub stderr_match: Option<bool>,
+    pub check_ok: Option<bool>,
+    pub lint_ok: Option<bool>,
+    pub lint_errors: u64,
+    pub lint_warnings: u64,
+    pub tests_ok: Option<bool>,
+    pub build_ok: Option<bool>,
+    pub cases_passed: u64,
+    pub cases_total: u64,
+    pub caps_verified: bool,
+}
+
+priv fn fmt_bytes_human(bytes: u64) -> str {
+    if bytes >= 1_048_576 {
+        let s = ""
+        std.text.push_f64(mut s, bytes.to_f64() / 1_048_576.0, 2)
+        "${s} MB"
+    } else if bytes >= 1_024 {
+        let s = ""
+        std.text.push_f64(mut s, bytes.to_f64() / 1_024.0, 1)
+        "${s} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn fmt_ms_from_us(opt: Option<u64>) -> str {
+    match opt {
+        .Some(us) => {
+            let s = ""
+            std.text.push_f64(mut s, us.to_f64() / 1000.0, 2)
+            "${s} ms"
+        }
+        .None => "n/a"
+    }
+}
+
+priv fn fmt_speedup(opt: Option<f64>) -> str {
+    match opt {
+        .Some(v) => {
+            if v >= 0.995 && v <= 1.005 {
+                return "SAME SPEED"
+            }
+            let s = ""
+            std.text.push_f64(mut s, v, 2)
+            if v > 1.005 { "${s}x FASTER" } else { "${s}x SLOWER" }
+        }
+        .None => "N/A"
+    }
+}
+
+priv fn port_caps_badge(caps: [str]) -> str {
+    if caps.len() == 0 { return "caps: [] (pure)" }
+    let items: Vec<str> = []
+    for c in caps { items.push(".${c}") }
+    "[${std.text.join(items, ", ")}]"
+}
+
+/// Renders an 80-column ASCII terminal card for `transfusion port`.
+pub fn render_port_terminal(d: PortCardData, public_mode: bool) -> str {
+    let badge = match d.status { "ported" => "PORTED", "dry_run" => "DRY RUN", _ => "FAILED" }
+    let src_label = if public_mode { "donor" } else { truncate_ascii(d.source_name, 36) }
+    let pkg_label = if public_mode { "ported_app" } else { truncate_ascii(d.pkg_name, 36) }
+    let parity_s = match d.parity_ok {
+        .Some(true) => if d.exact_bytes_match { "BYTE-IDENTICAL" } else { "JSON-IDENTICAL" }
+        .Some(false) => "FAIL"
+        .None => "PENDING"
+    }
+    let border = "+------------------------------------------------------------------------------+\n"
+    let out = border.clone()
+    out.push("| ${pad_right("transfusion port | ${d.lang_label} -> Blood ${d.toolchain}", 56)} ${pad_right(badge, 19)} |\n")
+    out.push("| ${pad_right("${src_label} -> ${pkg_label}  caps: ${port_caps_badge(d.caps.view_of())}", 76)} |\n")
+    out.push(border)
+    out.push("| ${pad_right("PARITY: ${parity_s}", 26)} ${pad_right("CASES: ${d.cases_passed}/${d.cases_total}", 18)} ${pad_right("ITERS: ${d.iterations_used}/${d.max_iters}", 14)} ${pad_right("${d.elapsed_ms} ms", 15)} |\n")
+    let sz_s = match d.blood_bytes {
+        .Some(bb) => "${fmt_bytes_human(d.donor_bytes)} -> ${fmt_bytes_human(bb)} (${fmt_pct_opt(d.size_delta_pct)})"
+        .None => "donor ${fmt_bytes_human(d.donor_bytes)}"
+    }
+    let scope = if d.cases_total > 1 { "case 1: " } else { "" }
+    let lat_s = "${scope}${fmt_ms_from_us(d.donor_median_us)} -> ${fmt_ms_from_us(d.blood_median_us)} (${fmt_speedup(d.speedup_x)})"
+    out.push("| ${pad_right("SIZE: ${sz_s}", 76)} |\n")
+    out.push("| ${pad_right("LAT:  ${lat_s}", 76)} |\n")
+    out.push(border)
+    out
+}
+
+/// Renders a static, zero-script, XML-escaped 1200x630 Donor -> Blood Language Port SVG Card.
+pub fn render_port_svg(d: PortCardData, public_mode: bool) -> str {
+    let accent = if d.status == "ported" { "#22C55E" } else if d.status == "dry_run" { "#38BDF8" } else { "#EF4444" }
+    let badge = xml_escape(match d.status { "ported" => "PORTED", "dry_run" => "DRY RUN", _ => "FAILED" })
+    let lang_x = xml_escape(d.lang_label)
+    let tc_x = xml_escape(d.toolchain)
+    let src_x = xml_escape(if public_mode { "donor" } else { truncate_ascii(d.source_name, 36) })
+    let pkg_x = xml_escape(if public_mode { "ported_app" } else { truncate_ascii(d.pkg_name, 36) })
+    let caps_x = xml_escape(port_caps_badge(d.caps.view_of()))
+    let policy_s = if d.caps_verified { "zero FFI | zero .Net" } else if d.status == "dry_run" { "policy targeted" } else { "policy unverified" }
+    let parity_v = match d.parity_ok {
+        .Some(true) => if d.exact_bytes_match { "BYTE-IDENTICAL" } else { "JSON-IDENTICAL" }
+        .Some(false) => "FAIL"
+        .None => "PENDING"
+    }
+    let parity_c = match d.parity_ok { .Some(true) => "#22C55E", .Some(false) => "#EF4444", .None => "#94A3B8" }
+    let parity_sub = xml_escape("${d.cases_passed}/${d.cases_total} cases | stderr: ${match d.stderr_match { .Some(true) => "match", .Some(false) => "diff", .None => "n/a" }}")
+    let lat_v = xml_escape(fmt_speedup(d.speedup_x))
+    let lat_c = match d.speedup_x { .Some(x) => if x > 1.005 { "#22C55E" } else { "#E2E8F0" }, .None => "#94A3B8" }
+    let scope = if d.cases_total > 1 { "c1: " } else { "" }
+    let lat_sub = xml_escape("${scope}${fmt_ms_from_us(d.donor_median_us)} -> ${fmt_ms_from_us(d.blood_median_us)}")
+    let sz_v = xml_escape(match d.size_delta_pct { .Some(_) => fmt_pct_opt(d.size_delta_pct), .None => fmt_bytes_human(d.donor_bytes) })
+    let sz_c = match d.size_delta_pct { .Some(v) => if v <= 0.0 { "#22C55E" } else { "#E2E8F0" }, .None => "#94A3B8" }
+    let sz_sub = xml_escape(match d.blood_bytes { .Some(bb) => "${fmt_bytes_human(d.donor_bytes)} -> ${fmt_bytes_human(bb)}", .None => "donor baseline" })
+    let iter_v = xml_escape("${d.iterations_used} / ${d.max_iters}")
+    let elapsed_s = ""
+    std.text.push_f64(mut elapsed_s, d.elapsed_ms.to_f64() / 1000.0, 2)
+    let iter_sub = xml_escape("${elapsed_s} s | lint ${d.lint_errors}e/${d.lint_warnings}w")
+    let chk = match d.check_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let lnt = match d.lint_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let tst = match d.tests_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let bld = match d.build_ok { .Some(true) => "PASS", .Some(false) => "FAIL", .None => "N/A" }
+    let gate_line = xml_escape("GATES: check ${chk} | lint ${lnt} (${d.lint_errors}e/${d.lint_warnings}w) | test ${tst} | build ${bld} | ratchet ${if d.parity_ok == .Some(true) { "PASS" } else if d.parity_ok == .Some(false) { "FAIL" } else { "N/A" }}")
+    let cap_line = xml_escape("CAPS: ${port_caps_badge(d.caps.view_of())} | ${if d.caps_verified { "ZERO FFI | ZERO .Net (verified Blood pkg)" } else if d.status == "dry_run" { "POLICY: TARGETED (dry run)" } else { "POLICY: UNVERIFIED" }}")
+
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\" role=\"img\" aria-label=\"Transfusion: Verified Language Port Card\">\n"
+    svg.push("  <rect width=\"1200\" height=\"630\" fill=\"#0B0E14\"/>\n")
+    svg.push("  <rect x=\"36\" y=\"36\" width=\"1128\" height=\"558\" rx=\"20\" fill=\"#121722\" stroke=\"#263042\" stroke-width=\"2\"/>\n")
+    svg.push("  <rect x=\"36\" y=\"36\" width=\"1128\" height=\"6\" rx=\"3\" fill=\"${accent}\"/>\n")
+    svg.push("  <text x=\"80\" y=\"100\" fill=\"#F8FAFC\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\" font-size=\"28\" font-weight=\"700\" letter-spacing=\"0.5\">Transfusion</text>\n")
+    svg.push("  <text x=\"80\" y=\"124\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\" letter-spacing=\"1\">Verified Language Port Card</text>\n")
+    svg.push("  <rect x=\"890\" y=\"76\" width=\"230\" height=\"46\" rx=\"23\" fill=\"#1B2230\" stroke=\"${accent}\" stroke-width=\"2\"/>\n")
+    svg.push("  <text x=\"1005\" y=\"106\" text-anchor=\"middle\" fill=\"${accent}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"18\" font-weight=\"700\">${badge}</text>\n")
+    svg.push("  <text x=\"80\" y=\"182\" fill=\"#F8FAFC\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\" font-size=\"44\" font-weight=\"700\">${lang_x} -&gt; Blood ${tc_x}</text>\n")
+    svg.push("  <text x=\"80\" y=\"226\" fill=\"#CBD5E1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"20\">${src_x} -&gt; ${pkg_x}</text>\n")
+    svg.push("  <text x=\"80\" y=\"254\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">caps: ${caps_x} | ${xml_escape(policy_s)}</text>\n")
+    svg.push("  <rect x=\"80\" y=\"284\" width=\"276\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"104\" y=\"316\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">PARITY</text>\n")
+    svg.push("  <text x=\"104\" y=\"356\" fill=\"${parity_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"24\" font-weight=\"700\">${parity_v}</text>\n")
+    svg.push("  <text x=\"104\" y=\"384\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${parity_sub}</text>\n")
+    svg.push("  <rect x=\"378\" y=\"284\" width=\"248\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"402\" y=\"316\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">LATENCY</text>\n")
+    svg.push("  <text x=\"402\" y=\"356\" fill=\"${lat_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"25\" font-weight=\"700\">${lat_v}</text>\n")
+    svg.push("  <text x=\"402\" y=\"384\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${lat_sub}</text>\n")
+    svg.push("  <rect x=\"648\" y=\"284\" width=\"248\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"672\" y=\"316\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">BINARY SIZE</text>\n")
+    svg.push("  <text x=\"672\" y=\"356\" fill=\"${sz_c}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"26\" font-weight=\"700\">${sz_v}</text>\n")
+    svg.push("  <text x=\"672\" y=\"384\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${sz_sub}</text>\n")
+    svg.push("  <rect x=\"918\" y=\"284\" width=\"202\" height=\"118\" rx=\"12\" fill=\"#1B2230\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"942\" y=\"316\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">ITERATIONS</text>\n")
+    svg.push("  <text x=\"942\" y=\"356\" fill=\"#E2E8F0\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"26\" font-weight=\"700\">${iter_v}</text>\n")
+    svg.push("  <text x=\"942\" y=\"384\" fill=\"#64748B\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"13\">${iter_sub}</text>\n")
+    svg.push("  <rect x=\"80\" y=\"428\" width=\"1040\" height=\"110\" rx=\"12\" fill=\"#0F141E\" stroke=\"#263042\" stroke-width=\"1.5\"/>\n")
+    svg.push("  <text x=\"106\" y=\"472\" fill=\"#E2E8F0\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"18\">${gate_line}</text>\n")
+    svg.push("  <text x=\"106\" y=\"508\" fill=\"#94A3B8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"15\">${cap_line}</text>\n")
+    svg.push("  <text x=\"80\" y=\"568\" fill=\"#475569\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\">generated by transfusion 0.0.1 | static pure-Blood SVG</text>\n")
+    svg.push("</svg>\n")
+    svg
+}

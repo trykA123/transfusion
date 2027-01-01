@@ -1,0 +1,334 @@
+namespace transfusion.canary
+
+
+pub struct CanaryResult {
+    pub id: u8,
+    pub name: str,
+    pub category: str,
+    pub status: str,
+    pub duration_ms: u64,
+    pub diagnostic: Option<str>,
+}
+
+pub struct CanaryReport {
+    pub blood: str,
+    pub toolchain: str,
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub mode: str,
+    pub results: Vec<CanaryResult>,
+}
+
+priv fn fmt_id2(id: u8) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, id.to_u64(), 2, std.text.Char('0'))
+    s
+}
+
+priv fn check_batch(
+    blood: str,
+    toolchain: str,
+    probes: [transfusion.canary_probes.CanaryProbe],
+    timeout_ns: u64,
+) -> (bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-canary-ws")
+    let Result.Ok(dir) = dir_res else { return (false, .Some("failed to create temp ws")) }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let db_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-canary-db")
+    let Result.Ok(db) = db_res else { return (false, .Some("failed to create temp db")) }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+
+    let manifest = "Package { name: \"canary\", toolchain: \"${toolchain}\" }\n"
+    let wr_m: Result<(), str> = try { transfusion.util.write_text_file(std.path.join(std.r#test.TempDir.path(dir), "package.blood"), manifest)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    if (wr_m) is Result.Err(msg) { return (false, .Some(msg)) }
+
+    let has_test = false
+    for p in probes {
+        let filename = "p${fmt_id2(p.id)}_${p.name}.blood"
+        let full = std.path.join(std.r#test.TempDir.path(dir), filename)
+        let wr: Result<(), str> = try { transfusion.util.write_text_file(full, p.source)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+        if (wr) is Result.Err(msg) { return (false, .Some(msg)) }
+        if p.source.contains("test \"") {
+            has_test = true
+        }
+    }
+
+    let args: Vec<str> = ["check", "--all-errors", "--db", std.r#test.TempDir.path(db), "--format=json"]
+    let out_res: Result<transfusion.util.RunOutput, str> = try { Result.Ok(transfusion.util.run_blood_timeout(blood, args.view_of(), std.r#test.TempDir.path(dir), timeout_ns)?) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    match out_res {
+        Result.Err(msg) => (false, .Some(msg))
+        Result.Ok(out) => {
+            if out.stdout_truncated || out.stderr_truncated {
+                return (false, .Some("blood check output truncated"))
+            }
+            if !out.timed_out && out.exit_code == .Some(0) {
+                if has_test {
+                    let targs: Vec<str> = ["test", "--frozen", "--db", std.r#test.TempDir.path(db)]
+                    let tres: Result<transfusion.util.RunOutput, str> = try { Result.Ok(transfusion.util.run_blood_timeout(blood, targs.view_of(), std.r#test.TempDir.path(dir), timeout_ns)?) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+                    match tres {
+                        Result.Err(msg) => (false, .Some("blood test spawn failed: ${msg}"))
+                        Result.Ok(tout) => {
+                            if tout.stdout_truncated || tout.stderr_truncated {
+                                (false, .Some("blood test output truncated"))
+                            } else if !tout.timed_out && tout.exit_code == .Some(0) {
+                                (true, .None)
+                            } else {
+                                (false, .Some("blood test failed: ${tout.stdout.trim()}${tout.stderr.trim()}"))
+                            }
+                        }
+                    }
+                } else {
+                    (true, .None)
+                }
+            } else {
+                let diags = transfusion.fleet_diag.parse_check_output("canary", out.stdout, out.stderr)
+                let msg = if diags.len() > 0 { diags[0].raw.clone() } else { "${out.stdout.trim()}${out.stderr.trim()}" }
+                (false, .Some(msg))
+            }
+        }
+    }
+}
+
+priv fn check_one_probe(
+    blood: str,
+    toolchain: str,
+    probe: transfusion.canary_probes.CanaryProbe,
+    timeout_ns: u64,
+) -> CanaryResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let single: Vec<transfusion.canary_probes.CanaryProbe> = [probe.clone()]
+    let (ok, diag) = check_batch(blood, toolchain, single.view_of(), timeout_ns)
+    let end_ns = std.sys.Clock.now()
+    let duration_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+    CanaryResult {
+        id: probe.id,
+        name: probe.name.clone(),
+        category: probe.category.clone(),
+        status: if ok { "pass" } else { "fail" },
+        duration_ms,
+        diagnostic: if ok { .None } else { diag },
+    }
+}
+
+priv fn run_workspace_manifest_inner(
+    blood: str,
+    toolchain: str,
+    timeout_ns: u64,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let dir = try { transfusion.util.make_temp_dir("bm-canary-multi")? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let db = try { transfusion.util.make_temp_dir("bm-canary-multi-db")? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+    let root = std.r#test.TempDir.path(dir)
+    let lib_dir = std.path.join(root, "lib")
+    let app_dir = std.path.join(root, "app")
+    let setup: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.make_dir_all(app_dir)?
+        transfusion.util.write_text_file(std.path.join(root, "workspace.blood"), "Workspace { toolchain: \"${toolchain}\", members: [\"lib\", \"app\"] }\n")?
+        transfusion.util.write_text_file(std.path.join(lib_dir, "package.blood"), "Package { name: \"lib\" }\n")?
+        transfusion.util.write_text_file(std.path.join(lib_dir, "lib.blood"), "namespace lib\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")?
+        transfusion.util.write_text_file(std.path.join(app_dir, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"lib\", source: .Path { path: \"../lib\" } }] }\n")?
+        transfusion.util.write_text_file(std.path.join(app_dir, "main.blood"), "namespace app\npub fn main() -> u8 { if lib.add(2, 3) == 5 { 0 } else { 1 } }\n")?
+    }
+    if (setup) is Result.Err(e) { fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    let args: Vec<str> = ["check", "--frozen", "--db", std.r#test.TempDir.path(db), "--format=json"]
+    let out = try { transfusion.util.run_blood_timeout(blood, args.view_of(), root, timeout_ns)? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    if out.stdout_truncated || out.stderr_truncated {
+        fail transfusion.util.MsgError { msg: "workspace check output truncated" }
+    }
+    if !out.timed_out && out.exit_code == .Some(0) {
+        return
+    }
+    let diags = transfusion.fleet_diag.parse_check_output("workspace", out.stdout, out.stderr)
+    if diags.len() > 0 { fail transfusion.util.MsgError { msg: diags[0].raw.clone() } }
+    fail transfusion.util.MsgError { msg: "${out.stdout.trim()}${out.stderr.trim()}" }
+}
+
+priv fn check_workspace_manifest(
+    blood: str,
+    toolchain: str,
+    timeout_ns: u64,
+) -> CanaryResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let res: Result<(), str> = try { run_workspace_manifest_inner(blood, toolchain, timeout_ns)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+    let end_ns = std.sys.Clock.now()
+    let duration_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+    match res {
+        Result.Ok(_) => CanaryResult { id: 19, name: "workspace_manifest_parse", category: "manifest", status: "pass", duration_ms, diagnostic: .None }
+        Result.Err(msg) => CanaryResult { id: 19, name: "workspace_manifest_parse", category: "manifest", status: "fail", duration_ms, diagnostic: .Some(msg) }
+    }
+}
+
+/// Validates `blood lint --format=json` output strictly (rejects duplicate keys and malformed JSON).
+pub fn parse_lint_json(stdout: str) -> () fails { transfusion.util.MsgError } {
+    let tree = try {
+        transfusion.json_strict.parse_strict_json(stdout.trim())?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "invalid lint JSON output: ${e.msg}" }
+    }
+    let warns_zero = match transfusion.json_strict.object_get_unsigned_zero(tree, "warnings") {
+        Result.Ok(v) => v
+        Result.Err(e) => fail transfusion.util.MsgError { msg: e }
+    }
+    let errs_zero = match transfusion.json_strict.object_get_unsigned_zero(tree, "errors") {
+        Result.Ok(v) => v
+        Result.Err(e) => fail transfusion.util.MsgError { msg: e }
+    }
+    if !(warns_zero && errs_zero) {
+        fail transfusion.util.MsgError { msg: "lint reported non-zero errors_zero=${errs_zero} warnings_zero=${warns_zero}" }
+    }
+}
+
+priv fn run_lint_clean_inner(
+    blood: str,
+    toolchain: str,
+    timeout_ns: u64,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let dir = try { transfusion.util.make_temp_dir("bm-canary-lint")? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let db = try { transfusion.util.make_temp_dir("bm-canary-lint-db")? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+    let root = std.r#test.TempDir.path(dir)
+    let setup: Result<(), std.sys.IoError> = try {
+        transfusion.util.write_text_file(std.path.join(root, "package.blood"), "Package { name: \"clean\", toolchain: \"${toolchain}\" }\n")?
+        transfusion.util.write_text_file(std.path.join(root, "main.blood"), "namespace clean\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")?
+    }
+    if (setup) is Result.Err(e) { fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    let args: Vec<str> = ["lint", "--db", std.r#test.TempDir.path(db), "--format=json"]
+    let out = try { transfusion.util.run_blood_timeout(blood, args.view_of(), root, timeout_ns)? } catch { e => fail transfusion.util.MsgError { msg: transfusion.util.fmt_io_err(e) } }
+    if out.timed_out { fail transfusion.util.MsgError { msg: "blood lint timed out" } }
+    if out.stdout_truncated || out.stderr_truncated { fail transfusion.util.MsgError { msg: "blood lint output truncated" } }
+    if out.exit_code != .Some(0) { fail transfusion.util.MsgError { msg: "${out.stdout.trim()}${out.stderr.trim()}" } }
+    parse_lint_json(out.stdout)?
+}
+
+priv fn check_lint_clean(
+    blood: str,
+    toolchain: str,
+    timeout_ns: u64,
+) -> CanaryResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let res: Result<(), str> = try { run_lint_clean_inner(blood, toolchain, timeout_ns)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+    let end_ns = std.sys.Clock.now()
+    let duration_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+    match res {
+        Result.Ok(_) => CanaryResult { id: 20, name: "lint_zero_warnings_clean", category: "cli", status: "pass", duration_ms, diagnostic: .None }
+        Result.Err(msg) => CanaryResult { id: 20, name: "lint_zero_warnings_clean", category: "cli", status: "fail", duration_ms, diagnostic: .Some(msg) }
+    }
+}
+
+/// Executes all 20 Blood canary probes (batch fast-path with per-probe isolation fallback).
+pub fn run_canary(
+    blood: str,
+    toolchain: str,
+    timeout_secs: u64,
+) -> CanaryReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let eff_secs = if timeout_secs == 0 { 1 } else { timeout_secs }
+    let timeout_ns = transfusion.util.secs_to_ns(eff_secs)
+    let probes = transfusion.canary_probes.source_probes()
+    let batch_start = std.sys.Clock.now()
+    let (batch_ok, batch_err) = check_batch(blood, toolchain, probes.view_of(), timeout_ns)
+    let batch_end = std.sys.Clock.now()
+    let batch_ms = if batch_end >= batch_start { (batch_end - batch_start) / 1_000_000 } else { 0 }
+
+    let mode = "batch"
+    let results: Vec<CanaryResult> = []
+    if batch_ok {
+        let denom = if probes.len() == 0 { 1 } else { probes.len() }
+        let per_ms = batch_ms / denom
+        for p in probes {
+            results.push(CanaryResult {
+                id: p.id,
+                name: p.name.clone(),
+                category: p.category.clone(),
+                status: "pass",
+                duration_ms: per_ms,
+                diagnostic: .None,
+            })
+        }
+    } else {
+        mode = "isolated"
+        let all_pass = true
+        for p in probes {
+            let r = check_one_probe(blood, toolchain, p, timeout_ns)
+            if r.status != "pass" { all_pass = false }
+            results.push(r)
+        }
+        if all_pass {
+            let diag = batch_err ?? "batch check failed while isolated probes passed"
+            results.push(CanaryResult {
+                id: 0,
+                name: "batch_consistency",
+                category: "cli",
+                status: "fail",
+                duration_ms: batch_ms,
+                diagnostic: .Some(diag),
+            })
+        }
+    }
+
+    results.push(check_workspace_manifest(blood, toolchain, timeout_ns))
+    results.push(check_lint_clean(blood, toolchain, timeout_ns))
+
+    let passed: u64 = 0
+    for r in results {
+        if r.status == "pass" { passed += 1 }
+    }
+    let failed = results.len() - passed
+    CanaryReport {
+        blood: blood.clone(),
+        toolchain: toolchain.clone(),
+        total: results.len(),
+        passed,
+        failed,
+        mode,
+        results,
+    }
+}
+
+/// Formats a concise human-readable summary of a `CanaryReport`.
+pub fn format_human(report: CanaryReport) -> str {
+    let out = "canary (${report.mode}): total=${report.total} passed=${report.passed} failed=${report.failed}\n"
+    for r in report.results {
+        if r.status != "pass" {
+            let d = r.diagnostic ?? ""
+            out.push("  FAIL [${fmt_id2(r.id)}] ${r.name}: ${d}\n")
+        }
+    }
+    out
+}
+
+/// Encodes a `CanaryReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: CanaryReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "blood"); transfusion.json_emit.val_str(mut b, report.blood); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "toolchain"); transfusion.json_emit.val_str(mut b, report.toolchain); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "total"); transfusion.json_emit.val_u64(mut b, report.total); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "passed"); transfusion.json_emit.val_u64(mut b, report.passed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failed"); transfusion.json_emit.val_u64(mut b, report.failed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "mode"); transfusion.json_emit.val_str(mut b, report.mode); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "results")
+    if report.results.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.results.len() {
+            let r = report.results[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "id"); transfusion.json_emit.val_u64(mut b, r.id.to_u64()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "name"); transfusion.json_emit.val_str(mut b, r.name); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "category"); transfusion.json_emit.val_str(mut b, r.category); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "status"); transfusion.json_emit.val_str(mut b, r.status); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "duration_ms"); transfusion.json_emit.val_u64(mut b, r.duration_ms); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "diagnostic"); transfusion.json_emit.val_opt_str(mut b, r.diagnostic); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.results.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

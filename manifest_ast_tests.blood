@@ -1,0 +1,205 @@
+namespace transfusion.manifest_ast
+
+test "manifest_ast_preserves_comments_raw_and_multiline_strings" {
+    let src = "// top comment toolchain: \"0.0.27\"\nPackage {\n    name: \"demo\"\n    desc: r#\"toolchain: \"0.0.27\" and \"quotes\"\"#\n    long: \"\"\"toolchain: \"0.0.26\"\nline two\"\"\"\n    raw_plain: r\"not a toolchain: \"0.0.25\"\"\n    toolchain: \"0.0.28\"\n    // trailing comment\n}\n"
+    let ast = parse_manifest_strict(src)?
+    assert ast.kind == "Package"
+    assert (ast.name) is .Some(n) && n.value == "demo"
+    assert (ast.toolchain) is .Some(tc) && tc.value == "0.0.28"
+    assert !ast.duplicate_toolchain
+
+    let ed = edit_set_toolchain(src, ast, "0.0.30")
+    let .Some(e) = ed else { assert false; return }
+    let patched = apply_edits(src, [e])?
+    assert patched.contains("// top comment toolchain: \"0.0.27\"")
+    assert patched.contains("r#\"toolchain: \"0.0.27\" and \"quotes\"\"#")
+    assert patched.contains("\"\"\"toolchain: \"0.0.26\"\nline two\"\"\"")
+    assert patched.contains("r\"not a toolchain: \"0.0.25\"\"")
+    assert patched.contains("toolchain: \"0.0.30\"")
+    assert patched.contains("// trailing comment")
+    let reparsed = parse_manifest_strict(patched)?
+    assert (reparsed.toolchain) is .Some(tc2) && tc2.value == "0.0.30"
+}
+
+test "manifest_ast_rejects_duplicate_toolchain" {
+    let src = "Package {\n    name: \"dup\"\n    toolchain: \"0.0.28\"\n    toolchain: \"0.0.29\"\n}\n"
+    let parsed = parse_manifest(src)?
+    assert parsed.duplicate_toolchain
+    assert parsed.toolchain_count == 2
+    let strict: Result<ManifestAst, transfusion.util.MsgError> = try parse_manifest_strict(src)
+    assert (strict) is Result.Err(_)
+}
+
+test "manifest_ast_parses_deps_grants_and_git_precedence" {
+    let src = "Package {\n    name: \"app\"\n    toolchain: \"0.0.28\"\n    caps: [.Fs, .Env]\n    deps: [\n        Dep { name: \"csv\", source: .Blood },\n        Dep { name: \"sub\", source: .Git { url: \"https://example.invalid/org/repo.git\", path: \"crates/sub\", rev: \"abc123\" }, caps: [.Net] },\n        Dep { name: \"local\", source: .Path { path: \"../local\" }, allow_ffi: false },\n        Dep { name: \"mylib\", source: .Member },\n    ]\n    test_deps: [\n        Dep { name: \"crypto.awslc\", source: .Blood },\n    ]\n    grants: [\n        Grant { source: .Blood, caps: [.Random], via: [\"crypto.awslc\"] },\n    ]\n}\n"
+    let ast = parse_manifest_strict(src)?
+    let .Some(rc) = ast.root_caps else { assert false; return }
+    assert rc.len() == 2
+    assert ast.deps.len() == 4
+    assert ast.test_deps.len() == 1
+    assert ast.grants.len() == 1
+    assert (ast.deps[0].source) is .Blood
+    match ast.deps[1].source {
+        .Git { url, path, rev, .. } => {
+            assert url == "https://example.invalid/org/repo.git"
+            assert path == .Some("crates/sub")
+            let .Some(rv) = rev else { assert false; return }
+            assert rv.value == "abc123"
+        }
+        _ => assert false
+    }
+    let .Some(d1c) = ast.deps[1].caps else { assert false; return }
+    assert d1c.len() == 1
+    assert d1c[0].value == ".Net"
+    assert (ast.deps[2].source) is .Path { .. }
+    assert !ast.deps[2].allow_ffi
+    assert (ast.deps[3].source) is .Member
+    let .Some(gc) = ast.grants[0].caps else { assert false; return }
+    assert gc[0].value == ".Random"
+    assert ast.grants[0].via[0].value == "crypto.awslc"
+
+    let rev_ed = edit_set_git_rev(src, ast, "sub", "def456")
+    let .Some(re) = rev_ed else { assert false; return }
+    let patched = apply_edits(src, [re])?
+    assert patched.contains("rev: \"def456\"")
+}
+
+test "manifest_ast_cap_monotonicity_blocks_unapproved_and_allows_approved" {
+    let src = "Package {\n    name: \"sec\"\n    toolchain: \"0.0.28\"\n    deps: [\n        Dep { name: \"crypto.awslc\", source: .Blood },\n    ]\n}\n"
+    let ast = parse_manifest_strict(src)?
+    let ed_opt = edit_add_dep_cap(src, ast, "crypto.awslc", ".Random")
+    let .Some(ed) = ed_opt else { assert false; return }
+
+    let blocked: Result<(str, Vec<CapWidening>), transfusion.util.MsgError> = try apply_edits_checked(src, [ed.clone()], false)
+    assert (blocked) is Result.Err(_)
+
+    let (patched, widenings) = apply_edits_checked(src, [ed], true)?
+    assert widenings.len() == 1
+    assert widenings[0].target == "dep:crypto.awslc"
+    assert widenings[0].added == ".Random"
+    assert patched.contains("caps: [.Random]")
+
+    let re = parse_manifest_strict(patched)?
+    let .Some(rec) = re.deps[0].caps else { assert false; return }
+    assert rec.len() == 1
+    assert rec[0].value == ".Random"
+}
+
+test "manifest_ast_compact_dep_patch_and_via_order_and_callbacks" {
+    let compact = "Package {\n    name: \"c\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"crypto.awslc\", source: .Blood}]\n}\n"
+    let ast = parse_manifest_strict(compact)?
+    let .Some(ed) = edit_add_dep_cap(compact, ast, "crypto.awslc", ".Random") else { assert false; return }
+    let patched = apply_edits(compact, [ed])?
+    assert patched.contains("source: .Blood, caps: [.Random] }")
+    let _ = parse_manifest_strict(patched)?
+
+    let g1 = "Package {\n    name: \"g\"\n    toolchain: \"0.0.28\"\n    grants: [Grant { source: .Blood, caps: [.Fs], via: [\"a\", \"b\"], allow_callbacks: [\"cb_a\"] }]\n}\n"
+    let g2 = "Package {\n    name: \"g\"\n    toolchain: \"0.0.28\"\n    grants: [Grant { source: .Blood, caps: [.Fs], via: [\"a\", \"b\"], allow_callbacks: [\"cb_a\", \"cb_b\"] }]\n}\n"
+    let ws = check_cap_monotonicity(parse_manifest_strict(g1)?, parse_manifest_strict(g2)?)
+    assert ws.len() == 1
+    assert ws[0].field == "allow_callbacks"
+    assert ws[0].added == "cb_b"
+
+    // Terminal via matching only: intermediate crypto.awslc grant must NOT be patched; both terminal ones MUST.
+    let gv = "Workspace {\n    toolchain: \"0.0.28\"\n    grants: [\n        Grant { source: .Blood, via: [\"crypto.awslc\", \"wrapper\"] },\n        Grant { source: .Blood, via: [\"app\", \"crypto.awslc\"] },\n        Grant { source: .Git, via: [\"other\", \"crypto.awslc\"] }\n    ]\n}\n"
+    let gvast = parse_manifest_strict(gv)?
+    let geds = edit_add_grant_caps(gv, gvast, "crypto.awslc", ".Random")
+    assert geds.len() == 2
+
+    // allow_callbacks empty-by-default: removing is NOT widening; adding to omitted IS widening.
+    let cb_some = "Package {\n    name: \"c\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"x\", source: .Blood, allow_callbacks: [\"cb_a\"] }]\n}\n"
+    let cb_none = "Package {\n    name: \"c\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"x\", source: .Blood }]\n}\n"
+    assert check_cap_monotonicity(parse_manifest_strict(cb_some)?, parse_manifest_strict(cb_none)?).len() == 0
+    let cb_add = check_cap_monotonicity(parse_manifest_strict(cb_none)?, parse_manifest_strict(cb_some)?)
+    assert cb_add.len() == 1
+    assert cb_add[0].added == "cb_a"
+
+    // New workspace member omitting caps compared against explicit empty-ceiling baseline is widening.
+    let empty_base = ManifestAst {
+        kind: "Package",
+        name: .None,
+        entry: .None,
+        toolchain: .None,
+        toolchain_count: 0,
+        duplicate_toolchain: false,
+        members: [],
+        deps: [],
+        test_deps: [],
+        grants: [],
+        root_caps: .Some([]),
+        root_test_caps: .Some([]),
+        root_span: parse_manifest_strict(cb_none)?.root_span,
+        comment_spans: [],
+    }
+    assert check_cap_monotonicity(empty_base, parse_manifest_strict(cb_none)?).len() >= 1
+
+    let empty_cap = "Package {\n    name: \"e\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"x\", source: .Blood, caps: [] }]\n}\n"
+    let none_cap = "Package {\n    name: \"e\"\n    toolchain: \"0.0.28\"\n    deps: [Dep { name: \"x\", source: .Blood }]\n}\n"
+    assert (parse_manifest_strict(empty_cap)?.deps[0].caps) is .Some(_)
+    assert (parse_manifest_strict(none_cap)?.deps[0].caps) is .None
+    let rem_ws = check_cap_monotonicity(parse_manifest_strict(empty_cap)?, parse_manifest_strict(none_cap)?)
+    assert rem_ws.len() == 1
+}
+
+test "manifest_ast_refuses_comment_overlap_and_expected_mismatch" {
+    let src = "// hello\nPackage { name: \"x\", toolchain: \"0.0.28\" }\n"
+    let bad_comment = TextEdit { lo: 0, hi: 8, expected: "// hello", replacement: "// world", rule: "bad" }
+    let rc: Result<str, transfusion.util.MsgError> = try apply_edits(src, [bad_comment])
+    assert (rc) is Result.Err(_)
+
+    let bad_exp = TextEdit { lo: 0, hi: 2, expected: "zz", replacement: "yy", rule: "bad_exp" }
+    let re: Result<str, transfusion.util.MsgError> = try apply_edits(src, [bad_exp])
+    assert (re) is Result.Err(_)
+}
+
+test "manifest_ast_qualified_dep_source_grant_rev_monotonicity_and_coupled_hash" {
+    let sha1 = "1111111111111111111111111111111111111111"
+    let sha2 = "2222222222222222222222222222222222222222"
+    let src = "Workspace {\n"
+    src.push("    toolchain: \"0.0.28\"\n")
+    src.push("    deps: [\n")
+    src.push("        Dep { name: \"lib_a\", source: DepSource.Git { url: \"/fixture/lib\", path: \"pkg/a\", rev: \"${sha1}\" } },\n")
+    src.push("        Dep { name: \"lib_hashed\", source: DepSource.Git { url: \"/fixture/lib\", rev: \"${sha1}\", hash: \"blake3:deadbeef\" } },\n")
+    src.push("        Dep { name: \"std_csv\", source: DepSource.Blood },\n")
+    src.push("        Dep { name: \"loc\", source: DepSource.Path { path: \"../loc\" } },\n")
+    src.push("        Dep { name: \"mem\", source: DepSource.Member },\n")
+    src.push("    ]\n")
+    src.push("    grants: [\n")
+    src.push("        Grant { source: DepSource.Git { url: \"/fixture/lib\", path: \"pkg/g\", rev: \"${sha1}\" }, via: [\"lib_a\", \"g\"], caps: [.Clock] },\n")
+    src.push("    ]\n")
+    src.push("}\n")
+
+    let ast = parse_manifest_strict(src)?
+    assert ast.deps.len() == 5
+    assert (ast.deps[0].source) is .Git { .. }
+    assert (ast.deps[1].source) is .Git { hash: .Some(_), .. }
+    assert (ast.deps[2].source) is .Blood
+    assert (ast.deps[3].source) is .Path { .. }
+    assert (ast.deps[4].source) is .Member
+    assert ast.grants.len() == 1
+    assert ast.grants[0].source_kind == "Git"
+    assert ast.grants[0].git_url == .Some("/fixture/lib")
+
+    let url_map: Map<str, str> = Map.new()
+    url_map.insert("/fixture/lib", sha2.clone())
+    // Coupled rev + hash is flagged and skipped by edit_refresh_git_revs.
+    let coupled = find_coupled_git_hash_pins(ast, url_map)
+    assert coupled.len() == 1
+    assert coupled[0].0 == "lib_hashed"
+
+    let pin_eds = edit_refresh_git_revs(src, ast, url_map)
+    assert pin_eds.len() == 2
+    let text_eds: Vec<TextEdit> = [pin_eds[0].3.clone(), pin_eds[1].3.clone()]
+    // P2-1: Default strict monotonicity MUST flag unauthorized grant rev change as widening.
+    let strict_res: Result<(str, Vec<CapWidening>), transfusion.util.MsgError> = try apply_edits_checked(src, text_eds.view_of(), false)
+    assert (strict_res) is Result.Err(_)
+    // Authorized --refresh-pins allows grant rev refresh while keeping hash/caps strict.
+    let (patched, widens) = apply_edits_checked_opts(src, text_eds.view_of(), ApplyCheckOpts { allow_cap_widening: false, allow_git_rev_refresh: true })?
+    assert widens.len() == 0
+    assert patched.contains("path: \"pkg/g\", rev: \"${sha2}\"")
+    assert patched.contains("rev: \"${sha1}\", hash: \"blake3:deadbeef\"")
+    // Even with allow_git_rev_refresh, changing a grant hash MUST be flagged as widening.
+    let hash_before = parse_manifest_strict("Workspace {\n    toolchain: \"0.0.30\"\n    grants: [Grant { source: DepSource.Git { url: \"/fixture/lib\", rev: \"${sha1}\", hash: \"blake3:aaaa\" }, via: [\"g\"], caps: [.Clock] }]\n}\n")?
+    let hash_after = parse_manifest_strict("Workspace {\n    toolchain: \"0.0.30\"\n    grants: [Grant { source: DepSource.Git { url: \"/fixture/lib\", rev: \"${sha2}\", hash: \"blake3:bbbb\" }, via: [\"g\"], caps: [.Clock] }]\n}\n")?
+    assert check_cap_monotonicity_mode(hash_before, hash_after, true).len() >= 1
+}

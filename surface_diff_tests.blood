@@ -1,0 +1,58 @@
+namespace transfusion.surface_diff
+
+test "surface_diff_parses_bundle_and_modifiers" {
+    let b = parse_sig_line("pub bundle watch.refusals.core { a, b }")
+    let .Some(eb) = b else { assert false; return }
+    assert eb.kind == "bundle"
+    assert eb.symbol == "watch.refusals.core"
+
+    let m = parse_sig_line("pub shareable service std.sys.Clock default std.sys.Clock.Live")
+    let .Some(em) = m else { assert false; return }
+    assert em.kind == "service"
+    assert em.symbol == "std.sys.Clock"
+
+    let l = parse_sig_line("linear struct std.sys.AtomicFile { .. }")
+    let .Some(el) = l else { assert false; return }
+    assert el.kind == "struct"
+    assert el.symbol == "std.sys.AtomicFile"
+
+    let bad = parse_sig_line("not a valid signature line")
+    assert (bad) is .None
+}
+
+test "surface_diff_preserves_overloads_and_reports_unparsed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("tf-sdiff-test")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let old_p = std.path.join(root, "old.sig")
+        let new_p = std.path.join(root, "new.sig")
+        let poly_p = std.path.join(root, "POLYFILLS.md")
+        let src_dir = std.path.join(root, "libs")
+        std.sys.Fs.make_dir_all(src_dir)?
+        transfusion.util.write_text_file(
+            old_p,
+            "# header\nfn watch.refusals.msg(a: u64) -> str\nfn watch.refusals.msg(a: str) -> str\nfn std.old.gone() -> u64\n",
+        )?
+        transfusion.util.write_text_file(
+            new_p,
+            "fn watch.refusals.msg(a: u64) -> str\nfn watch.refusals.msg(a: str) -> str\nfn std.text.fancy_pad(s: str) -> str\ngarbage line\n",
+        )?
+        transfusion.util.write_text_file(poly_p, "Pending retirement: std.text.fancy_pad\n")?
+        transfusion.util.write_text_file(
+            std.path.join(src_dir, "shim.blood"),
+            "// blood-polyfill(fancy_pad)\npub fn shim() {}\n",
+        )?
+        let rep = run_surface_diff(old_p, new_p, .Some(poly_p), .Some(src_dir))?
+        assert rep.unchanged_count == 2
+        assert rep.removed.len() == 1
+        assert rep.removed[0].symbol == "std.old.gone"
+        assert rep.added.len() == 1
+        assert rep.added[0].symbol == "std.text.fancy_pad"
+        assert rep.unparsed_lines.len() == 1
+        assert rep.polyfill_retirement_hints.len() == 2
+        let j = to_json(rep)
+        assert j.contains("\"unchanged_count\": 2")
+        assert j.contains("\"polyfill_retirement_hints\"")
+    }
+}

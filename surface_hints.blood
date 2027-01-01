@@ -1,0 +1,186 @@
+namespace transfusion.surface_hints
+
+pub struct SigEntry {
+    pub symbol: str,
+    pub kind: str,
+    pub sig: str,
+}
+
+pub struct PolyfillHint {
+    pub symbol: str,
+    pub kind: str,
+    pub sig: str,
+    pub source: str,
+    pub matched_terms: Vec<str>,
+}
+
+pub struct HintSource {
+    pub label: str,
+    pub terms: Set<str>,
+}
+
+priv fn is_stopword(w: str) -> bool {
+    match w {
+        "about" | "after" | "again" | "blood" | "bytes" | "could" | "entry" | "error"
+        | "field" | "files" | "from" | "have" | "here" | "into" | "local" | "match"
+        | "needs" | "other" | "paths" | "polyfill" | "polyfills" | "should" | "since"
+        | "still" | "struct" | "that" | "their" | "there" | "these" | "this" | "those"
+        | "trait" | "types" | "until" | "using" | "value" | "values" | "when" | "where"
+        | "which" | "while" | "with" | "would" => true
+        _ => false
+    }
+}
+
+priv fn is_term_byte(b: u8) -> bool {
+    transfusion.util.is_ident_byte(b) || b == 46
+}
+
+priv fn has_ascii_upper(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rsplit_dot_leaf(s: str) -> str {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 46 {
+            let tail: view str = s[i + 1..n]
+            return tail.to_owned()
+        }
+    }
+    s.clone()
+}
+
+pub fn extract_terms(text: str) -> Set<str> {
+    let terms: Set<str> = Set.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_term_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && is_term_byte(text.byte(i)) {
+            i += 1
+        }
+        let end = i
+        while start < end && text.byte(start) == 46 { start += 1 }
+        while end > start && text.byte(end - 1) == 46 { end -= 1 }
+        if end - start < 4 {
+            continue
+        }
+        let raw_v: view str = text[start..end]
+        let raw = raw_v.to_owned()
+        let lower = std.text.ascii_lower_str(raw)
+        if is_stopword(lower) {
+            continue
+        }
+        if raw.contains(".") {
+            if lower.starts_with("std.") || lower.starts_with("pkg.") {
+                let _ = terms.insert(lower.clone())
+            }
+            let leaf = rsplit_dot_leaf(lower)
+            if leaf.len() >= 4 && !is_stopword(leaf) {
+                let _ = terms.insert(leaf)
+            }
+        } else if lower.contains("_") || has_ascii_upper(raw) || lower.len() >= 5 {
+            let _ = terms.insert(lower)
+        }
+    }
+    terms
+}
+
+pub fn load_polyfill_sources(
+    polyfills_file: Option<str>,
+    scan_dir: Option<str>,
+) -> Vec<HintSource> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let sources: Vec<HintSource> = []
+    if polyfills_file is .Some(path) {
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail transfusion.util.MsgError { msg: "failed to read polyfills file ${path}: ${transfusion.util.fmt_io_err(std.sys.IoError { kind, path: ep })}" }
+            Malformed { at } => fail transfusion.util.MsgError { msg: "failed to read polyfills file ${path}: invalid UTF-8 at ${at}" }
+        }
+        let terms = extract_terms(text)
+        if terms.len() > 0 {
+            sources.push(HintSource { label: path.clone(), terms })
+        }
+    }
+    if scan_dir is .Some(dir) {
+        if !transfusion.util.path_exists(dir) {
+            fail transfusion.util.MsgError { msg: "scan-polyfills path does not exist: ${dir}" }
+        }
+        let files: Vec<str> = []
+        let wr: Result<(), str> = try {
+            transfusion.util.walk_files(dir, mut files)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(transfusion.util.fmt_io_err(e))
+        }
+        if wr is Result.Err(msg) {
+            fail transfusion.util.MsgError { msg: "failed to walk ${dir}: ${msg}" }
+        }
+        for file in files {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(file)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                Malformed { .. } => .None
+            }
+            let .Some(text) = text_opt else { continue }
+            let lines = text.lines()
+            for idx in 0u64..lines.len() {
+                if transfusion.util.find_opt(lines[idx], "// blood-polyfill(") is .Some(pos) {
+                    let sub: view str = lines[idx][pos..lines[idx].len()]
+                    let terms = extract_terms(sub.to_owned())
+                    if terms.len() > 0 {
+                        sources.push(HintSource {
+                            label: "${file}:${idx + 1}",
+                            terms,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    sources
+}
+
+pub fn compute_hints(added: [SigEntry], sources: [HintSource]) -> Vec<PolyfillHint> {
+    let hints: Vec<PolyfillHint> = []
+    for entry in added {
+        let lower_sym = std.text.ascii_lower_str(entry.symbol)
+        if !(lower_sym.starts_with("std.") || lower_sym.starts_with("pkg.")) {
+            continue
+        }
+        let leaf = rsplit_dot_leaf(lower_sym)
+        for src in sources {
+            let matched: Vec<str> = []
+            for term in src.terms.items_view() {
+                if term == lower_sym || term == leaf || (term.contains(".") && lower_sym.starts_with(term)) {
+                    matched.push(term.clone())
+                }
+            }
+            if matched.len() > 0 {
+                matched.sort()
+                hints.push(PolyfillHint {
+                    symbol: entry.symbol.clone(),
+                    kind: entry.kind.clone(),
+                    sig: entry.sig.clone(),
+                    source: src.label.clone(),
+                    matched_terms: matched,
+                })
+            }
+        }
+    }
+    hints.sort_by_key({ h => "${h.symbol}\0${h.source}\0${h.sig}" })
+    hints
+}

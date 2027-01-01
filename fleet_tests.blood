@@ -1,0 +1,123 @@
+namespace transfusion.fleet_scan
+
+test "fleet_parse_deps_handles_multiline_comments_and_strings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-fs-deps")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let lib_dir = std.path.join(root, "lib")
+        std.sys.Fs.make_dir_all(lib_dir)?
+        let app_dir = std.path.join(root, "app")
+        std.sys.Fs.make_dir_all(app_dir)?
+        let manifest = "// Dep { name: \"ignored_comment\" }\nPackage {\n  name: \"app\",\n  desc: \"Dep { name: \\\"ignored_str\\\" }\",\n  deps: [\n    Dep {\n      // nested comment\n      name: \"shared\",\n      source: .Path { path: \"../lib\" }\n    },\n    Dep {\n      name: \"bkit\",\n      source: .Git { url: \"https://example.invalid/bloodykit.git\" }\n    },\n    Dep { name: \"csv\", source: .Blood }\n  ]\n}\n"
+        transfusion.util.write_text_file(std.path.join(app_dir, "package.blood"), manifest)?
+        let rep = run_fleet_scan_with_aliases("false", [app_dir], 10, [])?
+        assert rep.total_repos == 1
+        assert rep.repos[0].path_deps.len() == 1
+        assert rep.repos[0].git_deps.len() == 1
+        assert rep.repos[0].deps.len() == 1
+        assert rep.repos[0].deps[0] == "csv"
+    }
+}
+
+test "fleet_diag_parse_json_and_text_diagnostics" {
+    let json_out = "{\"ok\":false,\"diagnostics\":[\"[check] rejected type_mismatch: expected u64 at foo.blood:12:3\"]}"
+    let d1 = transfusion.fleet_diag.parse_check_output("r1", json_out, "")
+    assert d1.len() == 1
+    assert d1[0].code == "type_mismatch"
+    assert d1[0].file == .Some("foo.blood")
+    assert d1[0].line == .Some(12)
+
+    let txt_err = "error[E0123]: bad thing\n  --> bar.blood:7:2\n  | line"
+    let d2 = transfusion.fleet_diag.parse_check_output("r2", "", txt_err)
+    assert d2.len() == 1
+    assert d2[0].code == "E0123"
+    assert d2[0].file == .Some("bar.blood")
+    assert d2[0].line == .Some(7)
+}
+
+test "fleet_fix_order_dedups_canonical_paths_and_detects_cycles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-fs-cycle")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let a_dir = std.path.join(root, "a")
+        let b_dir = std.path.join(root, "b")
+        let p1 = std.path.join(root, "g1/pkg")
+        let p2 = std.path.join(root, "g2/pkg")
+        std.sys.Fs.make_dir_all(a_dir)?
+        std.sys.Fs.make_dir_all(b_dir)?
+        std.sys.Fs.make_dir_all(p1)?
+        std.sys.Fs.make_dir_all(p2)?
+
+        let edges: Vec<transfusion.fleet_diag.RepoEdgeInput> = [
+            transfusion.fleet_diag.RepoEdgeInput { repo: "a", path: a_dir.clone(), error_count: 1, deps: [], path_deps: [b_dir.clone()], git_deps: [] },
+            transfusion.fleet_diag.RepoEdgeInput { repo: "b", path: b_dir.clone(), error_count: 1, deps: [], path_deps: [a_dir.clone()], git_deps: [] },
+        ]
+        let (order, has_cycle) = transfusion.fleet_diag.compute_fix_order_with_aliases(edges.view_of(), Map.new(), [])
+        assert has_cycle
+        assert order.len() == 2
+
+        let dup: Vec<transfusion.fleet_diag.RepoEdgeInput> = [
+            transfusion.fleet_diag.RepoEdgeInput { repo: "pkg", path: p1.clone(), error_count: 0, deps: [], path_deps: [p2.clone()], git_deps: [] },
+            transfusion.fleet_diag.RepoEdgeInput { repo: "pkg", path: p2.clone(), error_count: 0, deps: [], path_deps: [], git_deps: [] },
+        ]
+        let (dup_order, dup_cycle) = transfusion.fleet_diag.compute_fix_order_with_aliases(dup.view_of(), Map.new(), [])
+        assert !dup_cycle
+        assert dup_order.len() == 2
+        assert dup_order[0].path == p2
+        assert dup_order[1].path == p1
+    }
+}
+
+test "fleet_clustering_normalizes_numbers_and_sorts_desc" {
+    let ds: Vec<transfusion.fleet_diag.Diagnostic> = [
+        transfusion.fleet_diag.Diagnostic { repo: "r1", code: "type_mismatch", file: .None, line: .None, message: "bad 10 at a.blood:1", raw: "r" },
+        transfusion.fleet_diag.Diagnostic { repo: "r2", code: "type_mismatch", file: .None, line: .None, message: "bad 99 at b.blood:2", raw: "r" },
+        transfusion.fleet_diag.Diagnostic { repo: "r1", code: "other", file: .None, line: .None, message: "single", raw: "r" },
+    ]
+    let cs = transfusion.fleet_diag.cluster_diagnostics(ds.view_of())
+    assert cs.len() == 2
+    assert cs[0].count == 2
+    assert cs[0].repos.len() == 2
+    assert cs[1].count == 1
+}
+
+test "fleet_scan_skips_fifo_member_manifest_without_hanging" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-fs-fifo")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let m_dir = std.path.join(root, "m1")
+        std.sys.Fs.make_dir_all(m_dir)?
+        transfusion.util.write_text_file(
+            std.path.join(root, "workspace.blood"),
+            "Workspace { toolchain: \"0.0.28\", members: [\"m1\"] }\n",
+        )?
+        let fifo = std.path.join(m_dir, "package.blood")
+        let mk = transfusion.util.run_blood_timeout("mkfifo", [fifo.clone()], "", 5_000_000_000)?
+        assert mk.exit_code == .Some(0)
+        let rep = run_fleet_scan_with_aliases("false", [root], 5, [])?
+        assert rep.total_repos == 1
+        assert rep.repos[0].manifest_kind == "workspace"
+        assert rep.repos[0].deps.len() == 0
+    }
+}
+
+test "fleet_read_regular_text_nofollow_rejects_symlink_and_fifo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-fs-nf")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let real = std.path.join(root, "real.blood")
+        let link = std.path.join(root, "link.blood")
+        let fifo = std.path.join(root, "fifo.blood")
+        transfusion.util.write_text_file(real, "Package { name: \"ok\" }\n")?
+        std.sys.Fs.symlink(real, link)?
+        let mk = transfusion.util.run_blood_timeout("mkfifo", [fifo.clone()], "", 5_000_000_000)?
+        assert mk.exit_code == .Some(0)
+        assert (transfusion.util.read_regular_text_nofollow(real)) is .Some(_)
+        assert (transfusion.util.read_regular_text_nofollow(link)) is .None
+        assert (transfusion.util.read_regular_text_nofollow(fifo)) is .None
+    }
+}

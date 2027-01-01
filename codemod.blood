@@ -1,0 +1,1213 @@
+namespace transfusion.codemod
+
+
+pub struct FileEdit {
+    pub path: str,
+    pub replacements: u64,
+    pub applied: bool,
+}
+
+pub struct CodemodReport {
+    pub repo: str,
+    pub from: str,
+    pub to: str,
+    pub apply: bool,
+    pub ok: bool,
+    pub status: str,
+    pub rolled_back: bool,
+    pub rollback_errors: Vec<str>,
+    pub edits: Vec<FileEdit>,
+    pub check_diagnostic: Option<str>,
+}
+
+priv struct PlannedEdit {
+    path: str,
+    orig_bytes: Vec<u8>,
+    orig_mode: u32,
+    updated: str,
+    replacements: u64,
+}
+
+priv struct BackupEntry {
+    path: str,
+    orig_bytes: Vec<u8>,
+    orig_mode: u32,
+}
+
+/// Validates a strict numeric `X.Y.Z` toolchain version token (no leading zeros, no u64 overflow).
+pub fn validate_semver(v: str) -> () fails { transfusion.util.MsgError } {
+    let parts = v.split(".")
+    if parts.len() != 3 {
+        fail transfusion.util.MsgError { msg: "invalid toolchain version '${v}'; expected numeric X.Y.Z without leading zeros" }
+    }
+    for p in parts {
+        if p.is_empty() {
+            fail transfusion.util.MsgError { msg: "invalid toolchain version '${v}'; expected numeric X.Y.Z without leading zeros" }
+        }
+        for i in 0u64..p.len() {
+            if !transfusion.util.is_ascii_digit(p.byte(i)) {
+                fail transfusion.util.MsgError { msg: "invalid toolchain version '${v}'; expected numeric X.Y.Z without leading zeros" }
+            }
+        }
+        if p.len() > 1 && p.byte(0) == 48 {
+            fail transfusion.util.MsgError { msg: "invalid toolchain version '${v}'; expected numeric X.Y.Z without leading zeros" }
+        }
+        let parsed: Result<u64, str> = try {
+            Result.Ok(std.num.parse_u64(p)?)
+        } catch {
+            Malformed { .. } => Result.Err("malformed")
+            std.Overflow { .. } => Result.Err("overflow")
+        }
+        if (parsed) is Result.Err(_) {
+            fail transfusion.util.MsgError { msg: "invalid toolchain version '${v}'; numeric component overflow" }
+        }
+    }
+}
+
+priv fn match_colon_quoted(s: str, from_pos: u64, expected: str) -> Option<(u64, u64)> {
+    let n = s.len()
+    let pos = transfusion.util.skip_ws_and_comments(s, from_pos)
+    if pos >= n || s.byte(pos) != 58 {
+        return .None
+    }
+    pos = transfusion.util.skip_ws_and_comments(s, pos + 1)
+    if pos >= n || s.byte(pos) != 34 {
+        return .None
+    }
+    let val_start = pos + 1
+    let el = expected.len()
+    if transfusion.util.starts_with_at(s, val_start, expected)
+        && val_start + el < n
+        && s.byte(val_start + el) == 34
+    {
+        return .Some((val_start, val_start + el))
+    }
+    .None
+}
+
+/// Replaces `toolchain: "<from>"` outside comments and string literals with `toolchain: "<to>"`.
+priv fn rewrite_toolchain_field(input: str, from: str, to: str) -> (str, u64) {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let count: u64 = 0
+    let key = "toolchain"
+    let kl = key.len()
+
+    while i < n {
+        let b = input.byte(i)
+        if b == 47 && i + 1 < n && input.byte(i + 1) == 47 {
+            let start = i
+            while i < n && input.byte(i) != 10 { i += 1 }
+            let seg: view str = input[start..i]
+            out.push_str(seg.to_owned())
+            continue
+        }
+        if b == 47 && i + 1 < n && input.byte(i + 1) == 42 {
+            let start = i
+            i += 2
+            while i + 1 < n && !(input.byte(i) == 42 && input.byte(i + 1) == 47) { i += 1 }
+            i = if i + 2 <= n { i + 2 } else { n }
+            let seg: view str = input[start..i]
+            out.push_str(seg.to_owned())
+            continue
+        }
+        if b == 34 {
+            let start = i
+            i += 1
+            while i < n {
+                if input.byte(i) == 92 { i = if i + 2 <= n { i + 2 } else { n }; continue }
+                if input.byte(i) == 34 { i += 1; break }
+                i += 1
+            }
+            let seg: view str = input[start..i]
+            out.push_str(seg.to_owned())
+            continue
+        }
+        let before_ok = i == 0 || !transfusion.util.is_ident_byte(input.byte(i - 1))
+        if before_ok && transfusion.util.starts_with_at(input, i, key) {
+            if (match_colon_quoted(input, i + kl, from)) is .Some((vs, ve)) {
+                let pre: view str = input[i..vs]
+                out.push_str(pre.to_owned())
+                out.push_str(to)
+                i = ve
+                count += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), count)
+}
+
+priv fn scan_block_comment_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 2
+    while i + 1 < n {
+        if src.byte(i) == 42 && src.byte(i + 1) == 47 {
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn scan_raw_str_end(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    if start >= n || src.byte(start) != 114 { return .None }
+    if start > 0 && transfusion.util.is_ident_byte(src.byte(start - 1)) { return .None }
+    let j = start + 1
+    let hashes: u64 = 0
+    while j < n && src.byte(j) == 35 {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || src.byte(j) != 34 { return .None }
+    let i = j + 1
+    while i < n {
+        if src.byte(i) == 34 && i + 1 + hashes <= n {
+            let ok = for h in 0u64..hashes {
+                if src.byte(i + 1 + h) != 35 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+    .Some(n)
+}
+
+priv fn scan_multiline_str_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 3
+    let interp_depth: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if interp_depth == 0 {
+            if b == 92 {
+                i = if i + 2 <= n { i + 2 } else { n }
+                continue
+            }
+            if b == 36 && i + 1 < n {
+                let nb = src.byte(i + 1)
+                if nb == 36 {
+                    i += 2
+                    continue
+                }
+                if nb == 123 {
+                    interp_depth = 1
+                    i += 2
+                    continue
+                }
+            }
+            if b == 34 && i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                return i + 3
+            }
+            i += 1
+        } else {
+            if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+                while i < n && src.byte(i) != 10 { i += 1 }
+                continue
+            }
+            if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+                i = scan_block_comment_end(src, i)
+                continue
+            }
+            if b == 34 {
+                if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                    i = scan_multiline_str_end(src, i)
+                } else {
+                    i = scan_quoted_str_end(src, i)
+                }
+                continue
+            }
+            if b == 114 {
+                if (scan_raw_str_end(src, i)) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if b == 39 {
+                if (scan_char_lit_end(src, i)) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if b == 123 { interp_depth += 1 }
+            else if b == 125 { interp_depth -= 1 }
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn scan_char_lit_end(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    if start + 2 >= n || src.byte(start) != 39 { return .None }
+    let i = start + 1
+    if src.byte(i) == 92 {
+        i += 2
+        if i < n && src.byte(i - 1) == 117 && src.byte(i) == 123 {
+            while i < n && src.byte(i) != 125 && i - start < 16 { i += 1 }
+            if i < n && src.byte(i) == 125 { i += 1 }
+        }
+    } else {
+        while i < n && src.byte(i) != 39 && src.byte(i) != 10 && i - start < 6 { i += 1 }
+    }
+    if i < n && src.byte(i) == 39 {
+        return .Some(i + 1)
+    }
+    .None
+}
+
+/// Scans a double-quoted Blood string literal (handling `\"`, `$$` literal-dollar escapes,
+/// and nested `${...}` interpolations).
+priv fn scan_quoted_str_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    let interp_depth: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if interp_depth == 0 {
+            if b == 92 {
+                i = if i + 2 <= n { i + 2 } else { n }
+                continue
+            }
+            if b == 36 && i + 1 < n {
+                let nb = src.byte(i + 1)
+                if nb == 36 {
+                    i += 2
+                    continue
+                }
+                if nb == 123 {
+                    interp_depth = 1
+                    i += 2
+                    continue
+                }
+            }
+            if b == 34 {
+                return i + 1
+            }
+            i += 1
+        } else {
+            if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+                while i < n && src.byte(i) != 10 { i += 1 }
+                continue
+            }
+            if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+                i = scan_block_comment_end(src, i)
+                continue
+            }
+            if b == 34 {
+                if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                    i = scan_multiline_str_end(src, i)
+                } else {
+                    i = scan_quoted_str_end(src, i)
+                }
+                continue
+            }
+            if b == 114 {
+                if (scan_raw_str_end(src, i)) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if b == 39 {
+                if (scan_char_lit_end(src, i)) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if b == 123 { interp_depth += 1 }
+            else if b == 125 { interp_depth -= 1 }
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn peek_next_code_ident_with_end(src: str, from_pos: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    let i = transfusion.util.skip_ws_and_comments(src, from_pos)
+    if i >= n { return .None }
+    let b = src.byte(i)
+    if !(transfusion.util.is_ascii_alpha(b) || b == 95) { return .None }
+    let start = i
+    i += 1
+    while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+    let v: view str = src[start..i]
+    .Some((v.to_owned(), i))
+}
+
+priv fn peek_next_code_ident(src: str, from_pos: u64) -> Option<str> {
+    if (peek_next_code_ident_with_end(src, from_pos)) is .Some((w, _)) {
+        .Some(w)
+    } else {
+        .None
+    }
+}
+
+priv fn skip_horiz_ws(src: str, from_pos: u64) -> u64 {
+    let n = src.len()
+    let i = from_pos
+    while i < n && (src.byte(i) == 32 || src.byte(i) == 9) {
+        i += 1
+    }
+    i
+}
+
+/// Scans top-level type/trait/service declarations in `src` and records `name -> is_pub`.
+/// If a name is declared both `pub` and `priv`, records `false` (fail-closed).
+priv fn collect_declared_visibilities(src: str, mut vis_map: Map<str, bool>) {
+    let n = src.len()
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let pending_vis: Option<bool> = .None
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            while i < n && src.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            i = scan_block_comment_end(src, i)
+            continue
+        }
+        if b == 34 {
+            i = if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                scan_multiline_str_end(src, i)
+            } else {
+                scan_quoted_str_end(src, i)
+            }
+            continue
+        }
+        if b == 114 {
+            if (scan_raw_str_end(src, i)) is .Some(end) { i = end; continue }
+        }
+        if b == 39 {
+            if (scan_char_lit_end(src, i)) is .Some(end) { i = end; continue }
+        }
+        if b == 40 { paren_depth += 1; i += 1; continue }
+        if b == 41 { if paren_depth > 0 { paren_depth -= 1 }; i += 1; continue }
+        if b == 123 { brace_depth += 1; pending_vis = .None; i += 1; continue }
+        if b == 125 { if brace_depth > 0 { brace_depth -= 1 }; pending_vis = .None; i += 1; continue }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let start = i
+            i += 1
+            while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+            if brace_depth == 0 && paren_depth == 0 {
+                let seg: view str = src[start..i]
+                let word = seg.to_owned()
+                if word == "pub" {
+                    pending_vis = .Some(true)
+                } else if word == "priv" {
+                    pending_vis = .Some(false)
+                } else if word == "linear" || word == "copy" {
+                    let _ = word
+                } else if word == "struct" || word == "enum" || word == "trait" || word == "type" || word == "service" {
+                    let is_pub = pending_vis ?? false
+                    if (peek_next_code_ident_with_end(src, i)) is .Some((decl_name, _)) {
+                        match vis_map.get_cloned(decl_name) {
+                            .Some(prev) => {
+                                if !is_pub && prev {
+                                    vis_map.insert(decl_name, false)
+                                }
+                            }
+                            .None => {
+                                vis_map.insert(decl_name, is_pub)
+                            }
+                        }
+                    }
+                    pending_vis = .None
+                } else {
+                    pending_vis = .None
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Explicit allowlist of public core stdlib traits and types safe for `priv impl` stripping.
+priv fn is_known_public_std_path(path: str) -> bool {
+    match path {
+        "std.Show" | "std.Eq" | "std.Ord" | "std.Hash" | "std.Clone" | "std.Copy" | "std.Default" | "std.Drop" => true
+        "std.Debug" | "std.Display" | "std.From" | "std.Into" | "std.Json" | "std.JsonSchema" | "std.Storable" => true
+        "std.Send" | "std.Sync" | "std.Iterator" | "std.Iterable" => true
+        "std.Vec" | "std.Box" | "std.Option" | "std.Result" | "std.Map" | "std.Set" | "std.OrderedMap" => true
+        "std.Ordering" | "std.NotFound" | "std.bytes.Bytes" | "std.time.Duration" | "std.time.Timestamp" => true
+        "std.sys.IoError" | "std.Malformed" | "std.Overflow" => true
+        _ => false
+    }
+}
+
+/// Extracts the file's top-level `namespace <dotted.ident>` declaration (empty if absent).
+priv fn extract_file_namespace(src: str) -> str {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let next = transfusion.util.skip_ws_and_comments(src, i)
+        if next != i { i = next; continue }
+        let b = src.byte(i)
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            i = scan_block_comment_end(src, i)
+            continue
+        }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let start = i
+            i += 1
+            while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+            let seg: view str = src[start..i]
+            if seg.to_owned() == "namespace" {
+                let ns_lo = transfusion.util.skip_ws_and_comments(src, i)
+                let ns_hi = ns_lo
+                while ns_hi < n && (transfusion.util.is_ident_byte(src.byte(ns_hi)) || src.byte(ns_hi) == 46) {
+                    ns_hi += 1
+                }
+                if ns_hi > ns_lo {
+                    let nv: view str = src[ns_lo..ns_hi]
+                    return nv.to_owned()
+                }
+            }
+            return ""
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn is_builtin_public_ident(w: str) -> bool {
+    match w {
+        "for" | "where" | "mut" | "view" | "move" | "fn" | "needs" | "fails" | "in" | "self" | "Self" | "buf" => true
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "str" | "char" => true
+        "Vec" | "Box" | "Option" | "Result" | "Map" | "Set" | "OrderedMap" | "Ordering" | "NotFound" | "String" | "Bytes" | "Shared" | "Channel" | "Sink" => true
+        "Show" | "Eq" | "Ord" | "Hash" | "Copy" | "Drop" | "Default" | "From" | "Into" | "Iterator" | "Iterable" | "Storable" | "Send" | "Sync" => true
+        _ => false
+    }
+}
+
+/// Returns true ONLY when every type/trait component in an `impl` head (trait, type args,
+/// target type, and generic bounds) is provably public. Unknown or private items return false,
+/// preserving `priv impl` safely.
+priv fn impl_head_is_provably_all_public(src: str, after_impl: u64, vis_map: Map<str, bool>) -> bool {
+    let n = src.len()
+    let i = transfusion.util.skip_ws_and_comments(src, after_impl)
+    if i >= n { return false }
+
+    // Collect generic type parameters declared on `impl<T: Bound, U>` while checking bounds.
+    let type_params: Set<str> = Set.new()
+    let bound_refs: Vec<str> = []
+    if src.byte(i) == 60 {
+        i += 1
+        let angle: u64 = 1
+        let expect_param_name = true
+        while i < n && angle > 0 {
+            let next = transfusion.util.skip_ws_and_comments(src, i)
+            if next != i { i = next; continue }
+            let b = src.byte(i)
+            if b == 60 { angle += 1; i += 1; continue }
+            if b == 62 { angle -= 1; i += 1; continue }
+            if b == 44 && angle == 1 { expect_param_name = true; i += 1; continue }
+            if b == 58 && angle == 1 { expect_param_name = false; i += 1; continue }
+            if b == 61 && angle == 1 { expect_param_name = false; i += 1; continue }
+            if transfusion.util.is_ascii_alpha(b) || b == 95 {
+                let start = i
+                i += 1
+                while i < n && (transfusion.util.is_ident_byte(src.byte(i)) || src.byte(i) == 46) {
+                    i += 1
+                }
+                let tok_v: view str = src[start..i]
+                let tok = tok_v.to_owned()
+                if expect_param_name && angle == 1 && !tok.contains(".") {
+                    let _ = type_params.insert(tok)
+                    expect_param_name = false
+                } else {
+                    bound_refs.push(tok)
+                }
+                continue
+            }
+            i += 1
+        }
+        if angle != 0 { return false }
+    }
+
+    // Scan remaining impl head tokens until opening `{` of the impl body.
+    let saw_open_brace = false
+    let head_refs: Vec<str> = []
+    for br in bound_refs { head_refs.push(br.clone()) }
+    while i < n {
+        let next = transfusion.util.skip_ws_and_comments(src, i)
+        if next != i { i = next; continue }
+        let b = src.byte(i)
+        if b == 123 {
+            saw_open_brace = true
+            break
+        }
+        if b == 59 { return false }
+        if b == 34 {
+            i = if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                scan_multiline_str_end(src, i)
+            } else {
+                scan_quoted_str_end(src, i)
+            }
+            continue
+        }
+        if b == 114 {
+            if (scan_raw_str_end(src, i)) is .Some(end) { i = end; continue }
+        }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let start = i
+            i += 1
+            while i < n && (transfusion.util.is_ident_byte(src.byte(i)) || src.byte(i) == 46) {
+                i += 1
+            }
+            let tok_v: view str = src[start..i]
+            head_refs.push(tok_v.to_owned())
+            continue
+        }
+        i += 1
+    }
+    if !saw_open_brace || head_refs.len() == 0 {
+        return false
+    }
+    for r in head_refs {
+        if r.contains(".") {
+            if is_known_public_std_path(r) { continue }
+            // Any non-allowlisted qualified path cannot be proven public locally; preserve `priv impl`.
+            return false
+        }
+        if is_builtin_public_ident(r) { continue }
+        if type_params.contains(r) { continue }
+        if vis_map.get_cloned(r) != .Some(true) {
+            return false
+        }
+    }
+    true
+}
+
+/// Token-safe pre-rewrite codemod for Blood `0.0.29+` impl/layer visibility removal using `vis_map`:
+/// - Strips `pub` before top-level `impl` (always an error in 0.0.29+).
+/// - Strips `priv` before top-level `impl` ONLY when every head component is provably public
+///   (preserving valid `priv impl` for private/unknown types, traits, type args, or bounds).
+/// - Strips `pub`/`priv` before direct `fn` members inside confirmed `impl { ... }` and `layer { ... }` bodies.
+/// Preserves every byte outside deleted spans identically.
+pub fn strip_legacy_impl_visibility_with_vis(src: str, vis_map: Map<str, bool>) -> (str, u64) {
+    let n = src.len()
+    let del_spans: Vec<(u64, u64)> = []
+    let brace_stack: Vec<u8> = []
+    let paren_depth: u64 = 0
+    // 0 = none, 1 = impl header, 2 = layer header, 3 = layer needs/fails effect brace
+    let expect_body: u8 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let b = src.byte(i)
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            while i < n && src.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            i = scan_block_comment_end(src, i)
+            continue
+        }
+        if b == 34 {
+            i = if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                scan_multiline_str_end(src, i)
+            } else {
+                scan_quoted_str_end(src, i)
+            }
+            continue
+        }
+        if b == 114 {
+            if (scan_raw_str_end(src, i)) is .Some(end) {
+                i = end
+                continue
+            }
+        }
+        if b == 39 {
+            if (scan_char_lit_end(src, i)) is .Some(end) {
+                i = end
+                continue
+            }
+        }
+        if b == 40 {
+            paren_depth += 1
+            i += 1
+            continue
+        }
+        if b == 41 {
+            if paren_depth > 0 { paren_depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == 123 {
+            if brace_stack.len() == 0 && paren_depth == 0 {
+                if expect_body == 3 {
+                    brace_stack.push(0u8)
+                    expect_body = 2
+                } else if expect_body == 1 || expect_body == 2 {
+                    brace_stack.push(1u8)
+                    expect_body = 0
+                } else {
+                    brace_stack.push(0u8)
+                }
+            } else {
+                brace_stack.push(0u8)
+            }
+            i += 1
+            continue
+        }
+        if b == 125 {
+            if brace_stack.len() > 0 {
+                let _ = brace_stack.pop() catch { NotFound {} => 0u8 }
+            }
+            i += 1
+            continue
+        }
+        if (b == 61 || b == 59) && brace_stack.len() == 0 && paren_depth == 0 {
+            expect_body = 0
+            i += 1
+            continue
+        }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let start = i
+            i += 1
+            while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+            let seg: view str = src[start..i]
+            let word = seg.to_owned()
+            let at_top = brace_stack.len() == 0 && paren_depth == 0
+            let in_impl_body = brace_stack.len() == 1 && brace_stack[0] == 1u8 && paren_depth == 0
+
+            if at_top && (word == "pub" || word == "priv") {
+                if (peek_next_code_ident_with_end(src, i)) is .Some((nxt, nxt_end)) {
+                    if nxt == "impl" {
+                        let should_strip = if word == "pub" {
+                            true
+                        } else {
+                            impl_head_is_provably_all_public(src, nxt_end, vis_map)
+                        }
+                        if should_strip {
+                            let del_end = skip_horiz_ws(src, i)
+                            del_spans.push((start, del_end))
+                            i = del_end
+                            continue
+                        }
+                    }
+                }
+            }
+            if in_impl_body && (word == "pub" || word == "priv") {
+                if peek_next_code_ident(src, i) == .Some("fn") {
+                    let del_end = skip_horiz_ws(src, i)
+                    del_spans.push((start, del_end))
+                    i = del_end
+                    continue
+                }
+            }
+            if at_top {
+                if word == "impl" {
+                    expect_body = 1
+                } else if word == "layer" {
+                    expect_body = 2
+                } else if expect_body == 2 && (word == "needs" || word == "fails") {
+                    expect_body = 3
+                } else if word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "service" || word == "const" || word == "type" || word == "test" || word == "namespace" {
+                    expect_body = 0
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+
+    if del_spans.len() == 0 {
+        return (src.clone(), 0)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor: u64 = 0
+    let deleted_bytes: u64 = 0
+    for sp in del_spans {
+        let keep: view str = src[cursor..sp.0]
+        out.push_str(keep.to_owned())
+        deleted_bytes += sp.1 - sp.0
+        cursor = sp.1
+    }
+    let tail: view str = src[cursor..n]
+    out.push_str(tail.to_owned())
+    assert out.len() + deleted_bytes == n
+    (std.bytes.Bytes.into_str_lossy(move out), del_spans.len())
+}
+
+/// Token-safe pure-Blood pass removing trailing `;` after top-level `namespace <dotted.ident>;`
+/// for legacy Blood `< 0.0.24` source files, preserving every other byte identically.
+pub fn strip_legacy_namespace_semicolon(src: str) -> (str, u64) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let nxt = transfusion.util.skip_ws_and_comments(src, i)
+        if nxt != i { i = nxt; continue }
+        let b = src.byte(i)
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            i = scan_block_comment_end(src, i)
+            continue
+        }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let start = i
+            i += 1
+            while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+            let seg: view str = src[start..i]
+            if seg.to_owned() != "namespace" {
+                return (src.clone(), 0)
+            }
+            let ns_lo = transfusion.util.skip_ws_and_comments(src, i)
+            let ns_hi = ns_lo
+            while ns_hi < n && (transfusion.util.is_ident_byte(src.byte(ns_hi)) || src.byte(ns_hi) == 46) {
+                ns_hi += 1
+            }
+            if ns_hi == ns_lo { return (src.clone(), 0) }
+            let semi = skip_horiz_ws(src, ns_hi)
+            if semi < n && src.byte(semi) == 59u8 {
+                let rest = skip_horiz_ws(src, semi + 1)
+                let line_clear = rest == n
+                    || src.byte(rest) == 10u8
+                    || src.byte(rest) == 13u8
+                    || (src.byte(rest) == 47u8 && rest + 1 < n && src.byte(rest + 1) == 47u8)
+                let out = std.bytes.Bytes.with_capacity(n)
+                let pre: view str = src[0..semi]
+                out.push_str(pre.to_owned())
+                if line_clear {
+                    let post: view str = src[semi + 1..n]
+                    out.push_str(post.to_owned())
+                } else {
+                    out.push_byte(10u8)
+                    let post: view str = src[rest..n]
+                    out.push_str(post.to_owned())
+                }
+                return (std.bytes.Bytes.into_str_lossy(move out), 1)
+            }
+            return (src.clone(), 0)
+        }
+        return (src.clone(), 0)
+    }
+    (src.clone(), 0)
+}
+
+/// Token-safe pre-rewrite codemod for Blood `0.0.29+` impl/layer visibility removal.
+priv fn strip_legacy_impl_visibility(src: str) -> (str, u64) {
+    let vis_map: Map<str, bool> = Map.new()
+    collect_declared_visibilities(src, mut vis_map)
+    strip_legacy_impl_visibility_with_vis(src, vis_map)
+}
+
+/// Applies `strip_legacy_impl_visibility` across confined `.blood` source files under the
+/// selected package/workspace `source_roots` (excluding manifests and non-source dirs).
+pub fn apply_legacy_impl_visibility_roots(
+    repo_canon: str,
+    source_roots: [str],
+) -> Result<Vec<FileEdit>, str> needs { std.sys.Fs } {
+    // Sort source roots longest-first (most-specific owning root first) so nested child
+    // packages NEVER share visibility evidence with an enclosing outer package root.
+    let norm_roots: Vec<str> = []
+    let seen_r: Set<str> = Set.new()
+    for r in source_roots {
+        let nr = std.path.normalize(r)
+        if seen_r.insert(nr.clone()) {
+            norm_roots.push(nr)
+        }
+    }
+    // Simple deterministic insertion sort by descending path length, then lexical tie-break.
+    for si in 1u64..norm_roots.len() {
+        let cur = norm_roots[si].clone()
+        let j = si
+        while j > 0 {
+            let prev = norm_roots[j - 1]
+            let swap_needed = cur.len() > prev.len() || (cur.len() == prev.len() && cur < prev)
+            if !swap_needed { break }
+            norm_roots[j] = prev.clone()
+            j -= 1
+        }
+        norm_roots[j] = cur
+    }
+    let raw: Vec<(str, str)> = []
+    for root in norm_roots {
+        if !transfusion.util.path_exists(root) { continue }
+        let root_files: Vec<str> = []
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files_strict(root, mut root_files)
+        if (wr) is Result.Err(e) {
+            return Result.Err("failed to walk ${root}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        root_files.sort()
+        for rf in root_files {
+            raw.push((root.clone(), rf.clone()))
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let sources: Vec<(str, str, str)> = []
+    // Per-(source_root, namespace) visibility maps: NEVER merge bare names across distinct namespaces or packages.
+    let ns_vis_maps: Map<str, Map<str, bool>> = Map.new()
+    for pair in raw {
+        let root_tag = pair.0
+        let p = pair.1
+        if !seen.insert(p.clone()) { continue }
+        if !p.ends_with(".blood") { continue }
+        let leaf = transfusion.util.path_file_name(p)
+        if leaf == "package.blood" || leaf == "workspace.blood" { continue }
+        if !transfusion.util.is_regular_nofollow(p) { continue }
+        let orig_bytes = match try transfusion.util.read_regular_bytes_nofollow(p) {
+            Result.Ok(b) => b
+            Result.Err(e) => return Result.Err("failed to read source file ${p}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(orig_bytes.view_of())
+        let Result.Ok(text) = text_res else {
+            return Result.Err("invalid UTF-8 in source file ${p}")
+        }
+        let ns = extract_file_namespace(text)
+        let ns_key = if ns.is_empty() { "file:${p}" } else { "${root_tag}::ns:${ns}" }
+        let cur_vm = ns_vis_maps.get_cloned(ns_key) ?? Map.new()
+        collect_declared_visibilities(text, mut cur_vm)
+        ns_vis_maps.insert(ns_key.clone(), cur_vm)
+        sources.push((p.clone(), text, ns_key))
+    }
+
+    let edits: Vec<FileEdit> = []
+    for triple in sources {
+        let p = triple.0
+        let text = triple.1
+        let ns_key = triple.2
+        let vis_map = ns_vis_maps.get_cloned(ns_key) ?? Map.new()
+        let (updated, count) = strip_legacy_impl_visibility_with_vis(text, vis_map)
+        if count == 0 { continue }
+        let conf_res: Result<(), transfusion.util.MsgError> = try transfusion.util.verify_confined_regular(repo_canon, p)
+        if (conf_res) is Result.Err(e) {
+            return Result.Err("confinement check failed for ${p}: ${e.msg}")
+        }
+        let orig_mode_res: Result<u32, std.sys.IoError> = try transfusion.util.file_mode_or_default(p)
+        let orig_mode = match orig_mode_res {
+            Result.Ok(m) => m
+            Result.Err(e) => return Result.Err("failed to stat ${p}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        let w_res: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(p, std.bytes.of_str(updated).view_of(), .Some(orig_mode))
+        if (w_res) is Result.Err(e) {
+            return Result.Err("failed to write ${p}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        edits.push(FileEdit { path: p.clone(), replacements: count, applied: true })
+    }
+    Result.Ok(edits)
+}
+
+priv fn find_manifests(repo: str) -> Vec<str> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let all: Vec<str> = []
+    let wr: Result<(), str> = try { transfusion.util.walk_files(repo, mut all)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    if (wr) is Result.Err(msg) {
+        fail transfusion.util.MsgError { msg: "failed to walk ${repo}: ${msg}" }
+    }
+    let manifests: Vec<str> = []
+    for p in all {
+        let name = transfusion.util.path_file_name(p)
+        if name == "workspace.blood" || name == "package.blood" {
+            manifests.push(p.clone())
+        }
+    }
+    manifests.sort()
+    manifests
+}
+
+priv fn rollback_files(repo_canon: str, backups: [BackupEntry]) -> Vec<str> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    for entry in backups {
+        let chk: Result<(), str> = try { transfusion.util.verify_confined_regular(repo_canon, entry.path)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+        if (chk) is Result.Err(msg) {
+            errs.push("${entry.path}: ${msg}")
+            continue
+        }
+        let r: Result<(), str> = try { transfusion.util.write_atomic_mode(entry.path, entry.orig_bytes.view_of(), .Some(entry.orig_mode))?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+        if (r) is Result.Err(msg) {
+            errs.push("${entry.path}: ${msg}")
+        }
+    }
+    errs
+}
+
+priv struct ApplyCtx {
+    repo: str,
+    repo_canon: str,
+    from: str,
+    to: str,
+}
+
+priv fn apply_and_verify(
+    ctx: ApplyCtx,
+    planned: [PlannedEdit],
+    blood_bin: Option<str>,
+    db_path: Option<str>,
+) -> CodemodReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let backups: Vec<BackupEntry> = []
+    let edits: Vec<FileEdit> = []
+    for pe in planned {
+        let conf_res: Result<(), str> = try { transfusion.util.verify_confined_regular(ctx.repo_canon, pe.path)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+        if (conf_res) is Result.Err(msg) {
+            let rb_errs = rollback_files(ctx.repo_canon, backups.view_of())
+            if rb_errs.len() == 0 {
+                fail transfusion.util.MsgError { msg: "confinement check failed for ${pe.path}: ${msg}" }
+            } else {
+                fail transfusion.util.MsgError { msg: "confinement check failed for ${pe.path}: ${msg}; rollback errors: ${std.text.join(rb_errs, "; ")}" }
+            }
+        }
+        // Record backup BEFORE write_atomic_mode so post-rename dir fsync errors still roll back.
+        backups.push(BackupEntry { path: pe.path.clone(), orig_bytes: pe.orig_bytes.clone(), orig_mode: pe.orig_mode })
+        let up_bytes = std.bytes.of_str(pe.updated)
+        let wr: Result<(), str> = try { transfusion.util.write_atomic_mode(pe.path, up_bytes.view_of(), .Some(pe.orig_mode))?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+        if (wr) is Result.Err(msg) {
+            let rb_errs = rollback_files(ctx.repo_canon, backups.view_of())
+            if rb_errs.len() == 0 {
+                fail transfusion.util.MsgError { msg: "failed to write ${pe.path}: ${msg}" }
+            } else {
+                fail transfusion.util.MsgError { msg: "failed to write ${pe.path}: ${msg}; rollback errors: ${std.text.join(rb_errs, "; ")}" }
+            }
+        }
+        edits.push(FileEdit { path: pe.path.clone(), replacements: pe.replacements, applied: true })
+    }
+
+    match (blood_bin, db_path) {
+        (.Some(bb), .Some(dbp)) => {
+            let args: Vec<str> = ["check", "--db", dbp.clone(), "--format=json"]
+            let run_res: Result<transfusion.util.RunOutput, str> = try { Result.Ok(transfusion.util.run_blood_timeout(bb, args.view_of(), ctx.repo_canon, transfusion.util.secs_to_ns(120))?) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+            let diag_opt: Option<str> = match run_res {
+                Result.Ok(out) => {
+                    if out.exit_code == .Some(0) && !out.timed_out && !out.stdout_truncated && !out.stderr_truncated {
+                        .None
+                    } else if out.timed_out {
+                        .Some("blood check timed out after 120s")
+                    } else if out.stdout_truncated || out.stderr_truncated {
+                        .Some("blood check output truncated")
+                    } else {
+                        let combined = "${out.stdout.trim()}${out.stderr.trim()}"
+                        if combined.is_empty() {
+                            let exit_s = if (out.exit_code) is .Some(c) { "Some(${c})" } else { "None" }
+                            .Some("blood check exited with ${exit_s}")
+                        } else {
+                            .Some(combined)
+                        }
+                    }
+                }
+                Result.Err(msg) => .Some("failed to invoke blood check: ${msg}")
+            }
+            if (diag_opt) is .Some(diag) {
+                let rollback_errors = rollback_files(ctx.repo_canon, backups.view_of())
+                let rolled_back = rollback_errors.len() == 0
+                if rolled_back {
+                    for edit in mut edits { edit.applied = false }
+                }
+                return CodemodReport {
+                    repo: ctx.repo.clone(),
+                    from: ctx.from.clone(),
+                    to: ctx.to.clone(),
+                    apply: true,
+                    ok: false,
+                    status: "failed",
+                    rolled_back,
+                    rollback_errors,
+                    edits,
+                    check_diagnostic: .Some(diag),
+                }
+            }
+        }
+        _ => {}
+    }
+
+    CodemodReport {
+        repo: ctx.repo.clone(),
+        from: ctx.from.clone(),
+        to: ctx.to.clone(),
+        apply: true,
+        ok: true,
+        status: "updated",
+        rolled_back: false,
+        rollback_errors: [],
+        edits,
+        check_diagnostic: .None,
+    }
+}
+
+/// Executes a dry-run or transactional `--apply` toolchain version codemod.
+pub fn run_codemod(
+    repo: str,
+    from: str,
+    to: str,
+    blood: Option<str>,
+    apply: bool,
+) -> CodemodReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if !transfusion.util.is_dir(repo) {
+        fail transfusion.util.MsgError { msg: "repo directory does not exist: ${repo}" }
+    }
+    let repo_canon = try { std.sys.Fs.resolve(repo)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve repo ${repo}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    validate_semver(from)?
+    validate_semver(to)?
+    let manifests = find_manifests(repo_canon)?
+    let planned: Vec<PlannedEdit> = []
+    let saw_to = false
+    let saw_mismatch = false
+    for path in manifests {
+        if !transfusion.util.is_regular_nofollow(path) {
+            fail transfusion.util.MsgError { msg: "refusing non-regular manifest: ${path}" }
+        }
+        let orig_mode = try { transfusion.util.file_mode_or_default(path)? } catch { e => fail transfusion.util.MsgError { msg: "failed to stat ${path}: ${transfusion.util.fmt_io_err(e)}" } }
+        let orig_bytes = try { transfusion.util.read_regular_bytes_nofollow(path)? } catch { e => fail transfusion.util.MsgError { msg: "failed to read ${path}: ${transfusion.util.fmt_io_err(e)}" } }
+        let text = try { std.text.from_utf8_slice(orig_bytes.view_of())? } catch { e => fail transfusion.util.MsgError { msg: "invalid UTF-8 in manifest ${path}: ${e}" } }
+        let ast = transfusion.manifest_ast.parse_manifest_strict(text)?
+        match ast.toolchain {
+            .Some(tc) => {
+                if tc.value == from {
+                    if from == to {
+                        saw_to = true
+                    } else if (transfusion.manifest_ast.edit_set_toolchain(text, ast, to)) is .Some(ed) {
+                        let (updated, _) = transfusion.manifest_ast.apply_edits_checked(text, [ed], false)?
+                        planned.push(PlannedEdit { path: path.clone(), orig_bytes, orig_mode, updated, replacements: 1 })
+                    }
+                } else if tc.value == to {
+                    saw_to = true
+                } else {
+                    saw_mismatch = true
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // For legacy `< 0.0.24 -> >= 0.0.24` upgrades, also plan pure-Blood `namespace foo;` -> `namespace foo`
+    // source edits (and report/apply them transactionally alongside manifest updates).
+    if transfusion.packs.legacy_syntax_passes_for(from, to).len() > 0 && !saw_mismatch {
+        let all_files: Vec<str> = []
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files(repo_canon, mut all_files)
+        if (wr) is Result.Ok(_) {
+            all_files.sort()
+            for sp in all_files {
+                if !sp.ends_with(".blood") { continue }
+                let leaf = transfusion.util.path_file_name(sp)
+                if leaf == "package.blood" || leaf == "workspace.blood" { continue }
+                if !transfusion.util.is_regular_nofollow(sp) { continue }
+                let smode = try { transfusion.util.file_mode_or_default(sp)? } catch { e => fail transfusion.util.MsgError { msg: "failed to stat ${sp}: ${transfusion.util.fmt_io_err(e)}" } }
+                let sbytes = try { transfusion.util.read_regular_bytes_nofollow(sp)? } catch { e => fail transfusion.util.MsgError { msg: "failed to read ${sp}: ${transfusion.util.fmt_io_err(e)}" } }
+                let stext = try { std.text.from_utf8_slice(sbytes.view_of())? } catch { e => fail transfusion.util.MsgError { msg: "invalid UTF-8 in source ${sp}: ${e}" } }
+                let (supd, srep) = strip_legacy_namespace_semicolon(stext)
+                if srep > 0 {
+                    planned.push(PlannedEdit { path: sp.clone(), orig_bytes: sbytes, orig_mode: smode, updated: supd, replacements: srep })
+                }
+            }
+        }
+    }
+
+    if planned.len() == 0 {
+        let (st, ok_flag) = if saw_mismatch {
+            ("pin_mismatch", false)
+        } else if saw_to {
+            ("already_current", true)
+        } else {
+            ("unpinned", false)
+        }
+        return CodemodReport {
+            repo: repo.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            apply,
+            ok: ok_flag,
+            status: st,
+            rolled_back: false,
+            rollback_errors: [],
+            edits: [],
+            check_diagnostic: .None,
+        }
+    }
+
+    if !apply {
+        let edits: Vec<FileEdit> = []
+        for pe in planned {
+            edits.push(FileEdit { path: pe.path.clone(), replacements: pe.replacements, applied: false })
+        }
+        return CodemodReport {
+            repo: repo.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            apply: false,
+            ok: true,
+            status: "planned",
+            rolled_back: false,
+            rollback_errors: [],
+            edits,
+            check_diagnostic: .None,
+        }
+    }
+
+    // Pre-allocate validation scratch DB BEFORE mutating any manifest file.
+    let ctx = ApplyCtx {
+        repo: repo.clone(),
+        repo_canon,
+        from: from.clone(),
+        to: to.clone(),
+    }
+    if (blood) is .Some(blood_bin) {
+        let db = try { transfusion.util.make_temp_dir("bm-codemod-db")? } catch { e => fail transfusion.util.MsgError { msg: "temp db error: ${transfusion.util.fmt_io_err(e)}" } }
+        defer { std.r#test.TempDir.close_quiet(move db) }
+        apply_and_verify(ctx, planned.view_of(), .Some(blood_bin.clone()), .Some(std.r#test.TempDir.path(db).clone()))?
+    } else {
+        apply_and_verify(ctx, planned.view_of(), .None, .None)?
+    }
+}
+
+/// Formats a concise human-readable summary of a `CodemodReport`.
+pub fn format_human(report: CodemodReport) -> str {
+    let mode = if report.apply { "apply" } else { "dry-run" }
+    let out = "codemod (${mode}): ${report.from} -> ${report.to} status=${report.status} files=${report.edits.len()} ok=${report.ok} rolled_back=${report.rolled_back}\n"
+    for edit in report.edits {
+        out.push("  ${edit.path} (${edit.replacements} edit(s), applied=${edit.applied})\n")
+    }
+    for err in report.rollback_errors {
+        out.push("  ROLLBACK ERROR: ${err}\n")
+    }
+    if (report.check_diagnostic) is .Some(diag) {
+        out.push("  diagnostic: ${diag}\n")
+    }
+    out
+}
+
+/// Encodes a `CodemodReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: CodemodReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "repo"); transfusion.json_emit.val_str(mut b, report.repo); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "from"); transfusion.json_emit.val_str(mut b, report.from); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "to"); transfusion.json_emit.val_str(mut b, report.to); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "apply"); transfusion.json_emit.val_bool(mut b, report.apply); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, report.ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "status"); transfusion.json_emit.val_str(mut b, report.status); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rolled_back"); transfusion.json_emit.val_bool(mut b, report.rolled_back); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "rollback_errors"); transfusion.json_emit.val_str_array(mut b, 1, report.rollback_errors.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "edits")
+    if report.edits.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.edits.len() {
+            let e = report.edits[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "path"); transfusion.json_emit.val_str(mut b, e.path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "replacements"); transfusion.json_emit.val_u64(mut b, e.replacements); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "applied"); transfusion.json_emit.val_bool(mut b, e.applied); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.edits.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "check_diagnostic"); transfusion.json_emit.val_opt_str(mut b, report.check_diagnostic); transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

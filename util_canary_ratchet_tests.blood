@@ -1,0 +1,199 @@
+namespace transfusion.util
+
+test "util_isolation_env_overrides_all_three_keys" {
+    provide { std.sys.SystemEnv } {
+        let ov = blood_isolation_overrides()
+        let envp = build_envp(ov.view_of())
+        assert env_has_isolation_entry(envp.view_of())
+    }
+}
+
+test "util_subprocess_timeout_aborts_cleanly_and_truncates" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out_t = run_command_timeout("sleep", ["5"], "", 150_000_000)?
+        assert out_t.timed_out
+        assert out_t.duration_us < 3_000_000
+
+        let out_tr = run_command_timeout_env("printf", ["abcdefghij"], "", 5_000_000_000, [], 4)?
+        assert !out_tr.timed_out
+        assert out_tr.stdout_truncated
+        assert out_tr.stdout == "abcd"
+        assert !out_tr.stderr_truncated
+    }
+}
+
+test "util_post_exit_descendant_holding_stdout_marks_truncated_and_aborts" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = run_command_timeout("sh", ["-c", "printf hi; (sleep 5) & exit 0"], "", 5_000_000_000)?
+        assert !out.timed_out
+        assert out.exit_code == .Some(0)
+        assert out.stdout_truncated
+        assert out.duration_us < 3_000_000
+    }
+}
+
+test "util_continuous_output_respects_timeout" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = run_command_timeout("sh", ["-c", "while :; do printf xxxxxxxxxxxxxxxx; done"], "", 200_000_000)?
+        assert out.timed_out
+        assert out.duration_us < 3_000_000
+    }
+}
+
+test "util_normalize_ws_and_extract_manifest_field" {
+    assert normalize_ws("  pub   fn  f(s:   \"a   b\")  ") == "pub fn f(s: \"a   b\")"
+    let m = "// toolchain: \"0.0.1\"\nPackage { name: \"app\", desc: \"toolchain: \\\"0.0.2\\\"\", toolchain: \"0.0.28\" }\n"
+    assert extract_manifest_field(m, "toolchain") == .Some("0.0.28")
+    assert extract_manifest_field(m, "name") == .Some("app")
+    assert extract_manifest_field(m, "missing") == .None
+}
+
+test "util_walk_files_skips_ignored_dirs_and_write_atomic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("tf-util-fs")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "target"))?
+        let keep = std.path.join(root, "keep.blood")
+        write_atomic(keep, std.bytes.of_str("v1").view_of())?
+        write_atomic(keep, std.bytes.of_str("v2").view_of())?
+        assert std.sys.Fs.read_text(keep)? == "v2"
+        write_text_file(std.path.join(root, ".git/ignored"), "x")?
+        write_text_file(std.path.join(root, "target/ignored"), "x")?
+        let found: Vec<str> = []
+        walk_files(root, mut found)?
+        assert found.len() == 1
+        assert found[0] == keep
+    }
+}
+
+test "canary_probes_and_parse_lint_json" {
+    assert transfusion.canary_probes.source_probes().len() == 18
+    let ok: Result<(), MsgError> = try transfusion.canary.parse_lint_json("{\"warnings\":0,\"errors\":0}")
+    assert (ok) is Result.Ok(_)
+    let dup: Result<(), MsgError> = try transfusion.canary.parse_lint_json("{\"warnings\":0,\"warnings\":0,\"errors\":0}")
+    assert (dup) is Result.Err(_)
+    let nz: Result<(), MsgError> = try transfusion.canary.parse_lint_json("{\"warnings\":1,\"errors\":0}")
+    assert (nz) is Result.Err(_)
+    let neg_zero: Result<(), MsgError> = try transfusion.canary.parse_lint_json("{\"warnings\":-0,\"errors\":0}")
+    assert (neg_zero) is Result.Ok(_)
+    let neg: Result<(), MsgError> = try transfusion.canary.parse_lint_json("{\"warnings\":-1,\"errors\":0}")
+    assert (neg) is Result.Err(_)
+}
+
+test "ratchet_median_delta_and_json_parity" {
+    let odd: Vec<u64> = [30, 10, 20]
+    assert transfusion.ratchet.median(mut odd) == 20
+    let even: Vec<u64> = [40, 10, 20, 30]
+    assert transfusion.ratchet.median(mut even) == 25
+    assert transfusion.ratchet.delta_pct(0.0, 0.0) == .Some(0.0)
+    assert transfusion.ratchet.delta_pct(0.0, 5.0) == .None
+    assert transfusion.ratchet.delta_pct(100.0, 115.0) == .Some(15.0)
+
+    let cfg = transfusion.ratchet.RatchetConfig {
+        old_bin: "a",
+        new_bin: "b",
+        args: [],
+        runs: 1,
+        max_regression_pct: 10.0,
+        max_size_growth_pct: 10.0,
+        compare_json: true,
+        ignore_stdout: false,
+        timeout_secs: 5,
+        allow_nonzero: false,
+        abs_noise_floor_us: 500,
+    }
+    let eq: Result<(), MsgError> = try transfusion.ratchet.verify_stdout_parity(cfg, "{\"n\":1.0,\"k\":true}", "{\"k\":true,\"n\":1e0}")
+    assert (eq) is Result.Ok(_)
+    let ne: Result<(), MsgError> = try transfusion.ratchet.verify_stdout_parity(cfg, "{\"n\":1}", "{\"n\":2}")
+    assert (ne) is Result.Err(_)
+}
+
+test "util_dual_stream_drain_captures_stderr_under_heavy_stdout" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = run_command_timeout(
+            "sh",
+            ["-c", r"i=0; while [ $i -lt 40 ]; do printf '0123456789abcdef0123456789abcdef\n'; i=$((i+1)); done; printf 'ERR_MARKER\n' >&2"],
+            "",
+            5_000_000_000,
+        )?
+        assert !out.timed_out
+        assert out.exit_code == .Some(0)
+        assert !out.stdout_truncated
+        assert !out.stderr_truncated
+        assert out.stderr.contains("ERR_MARKER")
+    }
+}
+
+test "ratchet_byte_exact_stdout_and_stderr_parity_with_stdin" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-ratchet-raw")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+
+        let out_a = std.path.join(root, "out_80.sh")
+        let out_b = std.path.join(root, "out_81.sh")
+        let err_a = std.path.join(root, "err_80.sh")
+        let err_b = std.path.join(root, "err_81.sh")
+        write_atomic_mode(out_a, std.bytes.of_str("#!/bin/sh\ncat >/dev/null\nprintf '\\200'\n").view_of(), .Some(493u32))?
+        write_atomic_mode(out_b, std.bytes.of_str("#!/bin/sh\ncat >/dev/null\nprintf '\\201'\n").view_of(), .Some(493u32))?
+        write_atomic_mode(err_a, std.bytes.of_str("#!/bin/sh\ncat >/dev/null\nprintf '\\200' >&2\n").view_of(), .Some(493u32))?
+        write_atomic_mode(err_b, std.bytes.of_str("#!/bin/sh\ncat >/dev/null\nprintf '\\201' >&2\n").view_of(), .Some(493u32))?
+
+        // Distinct invalid UTF-8 stdout bytes (0x80 vs 0x81) MUST fail parity (never lossy-match as U+FFFD).
+        let rep_out = transfusion.ratchet.run_ratchet(transfusion.ratchet.RatchetConfig {
+            old_bin: out_a.clone(),
+            new_bin: out_b,
+            args: [],
+            runs: 1,
+            max_regression_pct: 500.0,
+            max_size_growth_pct: 100.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 10,
+            allow_nonzero: false,
+            abs_noise_floor_us: 100_000,
+            stdin_bytes: std.bytes.of_str("ping\n"),
+        })?
+        assert !rep_out.ok
+        assert !rep_out.parity_ok
+
+        // Distinct invalid UTF-8 stderr bytes (0x80 vs 0x81) MUST fail stderr parity too.
+        let rep_err = transfusion.ratchet.run_ratchet(transfusion.ratchet.RatchetConfig {
+            old_bin: err_a,
+            new_bin: err_b,
+            args: [],
+            runs: 1,
+            max_regression_pct: 500.0,
+            max_size_growth_pct: 100.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 10,
+            allow_nonzero: false,
+            abs_noise_floor_us: 100_000,
+            stdin_bytes: std.bytes.of_str("ping\n"),
+        })?
+        assert !rep_err.ok
+        assert !rep_err.stderr_match
+        assert !rep_err.parity_ok
+
+        // Identical invalid UTF-8 stdout bytes (0x80 vs 0x80) pass cleanly.
+        let rep_same = transfusion.ratchet.run_ratchet(transfusion.ratchet.RatchetConfig {
+            old_bin: out_a.clone(),
+            new_bin: out_a,
+            args: [],
+            runs: 1,
+            max_regression_pct: 500.0,
+            max_size_growth_pct: 100.0,
+            compare_json: false,
+            ignore_stdout: false,
+            timeout_secs: 10,
+            allow_nonzero: false,
+            abs_noise_floor_us: 100_000,
+            stdin_bytes: std.bytes.of_str("ping\n"),
+        })?
+        assert rep_same.ok
+        assert rep_same.parity_ok
+    }
+}

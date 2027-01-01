@@ -1,0 +1,207 @@
+namespace transfusion.port_report
+
+/// Unified versioned report produced by `transfusion port`.
+pub struct PortReport {
+    pub schema_version: u64,
+    pub command: str,
+    pub ok: bool,
+    pub status: str,
+    pub lang: str,
+    pub source_name: str,
+    pub pkg_name: str,
+    pub out_dir: Option<str>,
+    pub donor_bin_mode: str,
+    pub toolchain: str,
+    pub caps: Vec<str>,
+    pub caps_verified: bool,
+    pub max_iters: u64,
+    pub iterations_used: u64,
+    pub elapsed_ms: u64,
+    pub donor_bytes: u64,
+    pub blood_bytes: Option<u64>,
+    pub size_delta_pct: Option<f64>,
+    pub donor_median_us: Option<u64>,
+    pub blood_median_us: Option<u64>,
+    pub latency_delta_pct: Option<f64>,
+    pub speedup_x: Option<f64>,
+    pub parity_ok: Option<bool>,
+    pub exact_bytes_match: bool,
+    pub stderr_match: Option<bool>,
+    pub check_ok: Option<bool>,
+    pub lint_ok: Option<bool>,
+    pub lint_errors: u64,
+    pub lint_warnings: u64,
+    pub tests_ok: Option<bool>,
+    pub build_ok: Option<bool>,
+    pub cases_passed: u64,
+    pub cases_total: u64,
+    pub blood_bin: Option<str>,
+    pub failures: Vec<str>,
+    pub last_feedback_summary: Option<str>,
+}
+
+/// Redacts all identifying names, absolute paths, host metadata, and raw failure text for `--public`.
+pub fn sanitize_port_report_public(r: PortReport) -> PortReport {
+    let safe_failures: Vec<str> = []
+    if r.failures.len() > 0 {
+        safe_failures.push("${r.failures.len()} failure(s) omitted")
+    }
+    let safe_status = match r.status {
+        "ported" => "ported"
+        "dry_run" => "dry_run"
+        _ => "failed"
+    }
+    PortReport {
+        schema_version: r.schema_version,
+        command: "port",
+        ok: r.ok,
+        status: safe_status,
+        lang: transfusion.port_detect.public_lang_label(r.lang),
+        source_name: "donor",
+        pkg_name: "ported_app",
+        out_dir: .None,
+        donor_bin_mode: r.donor_bin_mode.clone(),
+        toolchain: r.toolchain.clone(),
+        caps: r.caps.clone(),
+        caps_verified: r.caps_verified,
+        max_iters: r.max_iters,
+        iterations_used: r.iterations_used,
+        elapsed_ms: r.elapsed_ms,
+        donor_bytes: r.donor_bytes,
+        blood_bytes: r.blood_bytes,
+        size_delta_pct: r.size_delta_pct,
+        donor_median_us: r.donor_median_us,
+        blood_median_us: r.blood_median_us,
+        latency_delta_pct: r.latency_delta_pct,
+        speedup_x: r.speedup_x,
+        parity_ok: r.parity_ok,
+        exact_bytes_match: r.exact_bytes_match,
+        stderr_match: r.stderr_match,
+        check_ok: r.check_ok,
+        lint_ok: r.lint_ok,
+        lint_errors: r.lint_errors,
+        lint_warnings: r.lint_warnings,
+        tests_ok: r.tests_ok,
+        build_ok: r.build_ok,
+        cases_passed: r.cases_passed,
+        cases_total: r.cases_total,
+        blood_bin: .None,
+        failures: safe_failures,
+        last_feedback_summary: .None,
+    }
+}
+
+priv fn to_card_data(r: PortReport) -> transfusion.card.PortCardData {
+    transfusion.card.PortCardData {
+        ok: r.ok,
+        status: r.status.clone(),
+        lang_label: transfusion.port_detect.lang_display(r.lang),
+        source_name: r.source_name.clone(),
+        pkg_name: r.pkg_name.clone(),
+        toolchain: r.toolchain.clone(),
+        caps: r.caps.clone(),
+        iterations_used: r.iterations_used,
+        max_iters: r.max_iters,
+        elapsed_ms: r.elapsed_ms,
+        donor_bytes: r.donor_bytes,
+        blood_bytes: r.blood_bytes,
+        size_delta_pct: r.size_delta_pct,
+        donor_median_us: r.donor_median_us,
+        blood_median_us: r.blood_median_us,
+        latency_delta_pct: r.latency_delta_pct,
+        speedup_x: r.speedup_x,
+        parity_ok: r.parity_ok,
+        exact_bytes_match: r.exact_bytes_match,
+        stderr_match: r.stderr_match,
+        check_ok: r.check_ok,
+        lint_ok: r.lint_ok,
+        lint_errors: r.lint_errors,
+        lint_warnings: r.lint_warnings,
+        tests_ok: r.tests_ok,
+        build_ok: r.build_ok,
+        cases_passed: r.cases_passed,
+        cases_total: r.cases_total,
+        caps_verified: r.caps_verified,
+    }
+}
+
+/// Persists optional `--report` JSON and `--card` SVG artifacts, failing closed on write error.
+pub fn write_artifacts(
+    report: PortReport,
+    card_svg: Option<str>,
+    report_file: Option<str>,
+    public_mode: bool,
+) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let out_rep = if public_mode { sanitize_port_report_public(report) } else { report }
+    if (report_file) is .Some(rp) {
+        let j = to_json(out_rep)
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(rp, std.bytes.of_str("${j}\n").view_of(), .Some(420u32))
+        if (wr) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to write --report '${rp}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+    }
+    if (card_svg) is .Some(sp) {
+        let svg = transfusion.card.render_port_svg(to_card_data(out_rep), public_mode)
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(sp, std.bytes.of_str(svg).view_of(), .Some(420u32))
+        if (wr) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to write --card '${sp}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+    }
+}
+
+/// Renders an 80-column ASCII terminal summary for `transfusion port`.
+pub fn render_terminal(report: PortReport, public_mode: bool) -> str {
+    let r = if public_mode { sanitize_port_report_public(report) } else { report }
+    transfusion.card.render_port_terminal(to_card_data(r), public_mode)
+}
+
+priv fn push_opt_bool_field(mut b: std.bytes.Bytes, k: str, opt: Option<bool>, more: bool) {
+    transfusion.json_emit.key(mut b, 1, k)
+    match opt { .Some(v) => transfusion.json_emit.val_bool(mut b, v), .None => b.push_str("null") }
+    transfusion.json_emit.end_field(mut b, more)
+}
+
+/// Encodes a `PortReport` as pretty 2-space JSON (`schema_version: 1`).
+pub fn to_json(report: PortReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "schema_version"); transfusion.json_emit.val_u64(mut b, report.schema_version); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "tool"); transfusion.json_emit.val_str(mut b, "transfusion"); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "command"); transfusion.json_emit.val_str(mut b, report.command); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, report.ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "status"); transfusion.json_emit.val_str(mut b, report.status); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "lang"); transfusion.json_emit.val_str(mut b, report.lang); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "source_name"); transfusion.json_emit.val_str(mut b, report.source_name); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "pkg_name"); transfusion.json_emit.val_str(mut b, report.pkg_name); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "out_dir"); transfusion.json_emit.val_opt_str(mut b, report.out_dir); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "donor_bin_mode"); transfusion.json_emit.val_str(mut b, report.donor_bin_mode); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "toolchain"); transfusion.json_emit.val_str(mut b, report.toolchain); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "caps"); transfusion.json_emit.val_str_array(mut b, 1, report.caps.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "caps_verified"); transfusion.json_emit.val_bool(mut b, report.caps_verified); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "max_iters"); transfusion.json_emit.val_u64(mut b, report.max_iters); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "iterations_used"); transfusion.json_emit.val_u64(mut b, report.iterations_used); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "elapsed_ms"); transfusion.json_emit.val_u64(mut b, report.elapsed_ms); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "donor_bytes"); transfusion.json_emit.val_u64(mut b, report.donor_bytes); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "blood_bytes"); transfusion.json_emit.val_opt_u64(mut b, report.blood_bytes); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "size_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, report.size_delta_pct); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "donor_median_us"); transfusion.json_emit.val_opt_u64(mut b, report.donor_median_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "blood_median_us"); transfusion.json_emit.val_opt_u64(mut b, report.blood_median_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "latency_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, report.latency_delta_pct); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "speedup_x"); transfusion.json_emit.val_opt_f64(mut b, report.speedup_x); transfusion.json_emit.end_field(mut b, true)
+    push_opt_bool_field(mut b, "parity_ok", report.parity_ok, true)
+    transfusion.json_emit.key(mut b, 1, "exact_bytes_match"); transfusion.json_emit.val_bool(mut b, report.exact_bytes_match); transfusion.json_emit.end_field(mut b, true)
+    push_opt_bool_field(mut b, "stderr_match", report.stderr_match, true)
+    push_opt_bool_field(mut b, "check_ok", report.check_ok, true)
+    push_opt_bool_field(mut b, "lint_ok", report.lint_ok, true)
+    transfusion.json_emit.key(mut b, 1, "lint_errors"); transfusion.json_emit.val_u64(mut b, report.lint_errors); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "lint_warnings"); transfusion.json_emit.val_u64(mut b, report.lint_warnings); transfusion.json_emit.end_field(mut b, true)
+    push_opt_bool_field(mut b, "tests_ok", report.tests_ok, true)
+    push_opt_bool_field(mut b, "build_ok", report.build_ok, true)
+    transfusion.json_emit.key(mut b, 1, "cases_passed"); transfusion.json_emit.val_u64(mut b, report.cases_passed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "cases_total"); transfusion.json_emit.val_u64(mut b, report.cases_total); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "blood_bin"); transfusion.json_emit.val_opt_str(mut b, report.blood_bin); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failures"); transfusion.json_emit.val_str_array(mut b, 1, report.failures.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "last_feedback_summary"); transfusion.json_emit.val_opt_str(mut b, report.last_feedback_summary); transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

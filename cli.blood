@@ -1,0 +1,1050 @@
+namespace transfusion.cli
+
+
+const VERSION_STR: str = "transfusion 0.0.1 (blood 0.0.30)\n"
+const USAGE: str = "transfusion <subcommand> [options]\n\nHero commands:\n  port <source> --out <blood_dir> [--from LANG|auto] [--donor-bin PATH | --donor-cmd CMD] [--build-cmd CMD] [--agent-cmd CMD] [--args ARG | --case A,B | --case-file FILE] [--stdin FILE | --stdin-text TEXT] [--compare-json] [--allow-nonzero] [--check-stderr | --ignore-stderr] [--max-iters 1..=20] [--blood BIN] [--name PKG] [--caps CSV] [--card FILE.svg] [--report FILE.json] [--public] [--dry-run] [--timeout-secs 1..=600] [--json]\n  plan [dir] [--from VER] [--to VER] [--blood BIN] [--out FILE] [--offline] [--allow-local-git] [--refresh-pins] [--migrations-dir DIR] [--std-store DIR] [--json]\n  up [dir] [--from VER] [--to VER] [--blood BIN] [--old-blood BIN] [--ratchet] [--card FILE.svg] [--report FILE.json] [--emit-packets FILE.json] [--public] [--allow-dirty] [--allow-cap-widening] [--allow-local-git] [--refresh-pins] [--migrations-dir DIR] [--std-store DIR] [--offline] [--skip-tests] [--json]\n  verify [dir] [--blood BIN] [--allow-local-git] [--std-store DIR] [--skip-tests] [--offline] [--json]\n  undo [dir] [--json]\n  card <report.json> [--svg FILE.svg] [--markdown] [--public]\n\nTooling subcommands:\n  surface-diff --old <old.sig> --new <new.sig> [--polyfills <POLYFILLS.md>] [--scan-polyfills <dir>] [--json]\n  fleet-scan --blood <bin> --repos <dir> [--repos <dir>...] [--alias dep=repo...] [--frozen] [--timeout-secs <n>] [--json]\n  skill-doctest --blood <bin> --paths <path> [--paths <path>...] [--toolchain <ver>] [--json]\n  canary --blood <bin> [--toolchain <ver>] [--timeout-secs <n>] [--json]\n  ratchet --old-bin <path> --new-bin <path> [--args <arg>...] [--stdin FILE | --stdin-text TEXT] [--runs <1..=1000>] [--max-regression-pct <f64>] [--max-size-growth-pct <f64>] [--abs-noise-floor-us <n>] [--allow-nonzero] [--compare-json] [--ignore-stdout] [--timeout-secs <n>] [--json]\n  codemod --repo <dir> --from <X.Y.Z> --to <X.Y.Z> [--blood <bin>] [--apply] [--json]\n\nOptions:\n  -h, --help          Print help (use `<subcommand> --help` for targeted help)\n  -V, --version       Print version information\n\nExit codes: 0 clean/pass, 1 findings/failures/rolled_back, 2 usage/config error, 3 incomplete rollback.\n"
+
+/// Returns targeted help text for a single subcommand (or global usage if unknown).
+pub fn subcommand_help(sub: str) -> str {
+    match sub {
+        "port" => "Usage: transfusion port <source_dir_or_file> --out <blood_dir> [options]\n\nPort any compiled or interpreted CLI program to Pure Blood with closed-loop check/lint/test/build/ratchet verification.\n\nOptions:\n  --out DIR              Output Blood package directory (required)\n  --from LANG|auto       Donor language label (auto detects C/C++/Rust/Go/Zig/Swift/Java/C#/Python/Node/Bun/sh/bash/Lua/Perl/Ruby/PHP + shebangs; any custom label accepted)\n  --donor-bin PATH       Pre-built donor executable\n  --donor-cmd CMD        Custom donor runner command (quote-aware argv split; executed directly without shell)\n  --build-cmd CMD        Custom build command executed in isolated 0700 scratch snapshot ($$TRANSFUSION_OUT_BIN)\n  --agent-cmd CMD        Agent shell command invoked each iteration ($$TRANSFUSION_PROMPT_FILE, $$TRANSFUSION_FEEDBACK_FILE, $$TRANSFUSION_OUT_DIR)\n  --args ARG             Single-case CLI argument (repeatable)\n  --case A,B             Comma-separated case args (repeatable)\n  --case-file FILE       JSON case array supporting name, args, stdin, stdin_file, env, compare_json, allow_nonzero, check_stderr\n  --stdin FILE           Pipe file bytes to stdin for baseline and candidate runs\n  --stdin-text TEXT      Pipe inline UTF-8 text to stdin for baseline and candidate runs\n  --compare-json         Compare stdout as canonical RFC 8259 JSON\n  --allow-nonzero        Permit matching non-zero exit codes\n  --check-stderr         Verify stderr byte parity (default)\n  --ignore-stderr        Do not fail parity on stderr differences\n  --max-iters 1..=20     Maximum closed-loop repair iterations (default 6)\n  --blood BIN            Blood compiler executable (default: blood, >= 0.0.30)\n  --name PKG             Pure Blood package name override\n  --caps CSV             Allowed capabilities CSV (default: Fs,Stdio,Env; zero FFI, zero .Net)\n  --card FILE.svg        Write static pure-Blood SVG Port Card\n  --report FILE.json     Write PortReport JSON\n  --public               Redact local paths, hostnames, and identifiers\n  --dry-run              Capture golden baselines and scaffold package/prompt without running loop\n  --timeout-secs 1..=600 Per-step timeout in seconds (default 180)\n  --json                 Emit structured JSON output (and JSON error envelopes)\n"
+        "plan" => "Usage: transfusion plan [dir] [options]\n\nRead-only Blood toolchain upgrade preview (never mutates the target repository).\n\nOptions:\n  --from X.Y.Z           Baseline version override for unpinned historical manifests\n  --to X.Y.Z             Target Blood version (default: auto-detected from <blood> --version)\n  --blood BIN            Target Blood compiler executable\n  --out FILE             Write UpgradeReport JSON to FILE (must be outside checkout)\n  --offline              Run blood pkg update --offline preserving host mirror cache\n  --allow-local-git      Permit local file:// Git dependencies (BLOOD_PKG_ALLOW_LOCAL=1)\n  --refresh-pins         Preview refreshing stale local Git 40-hex rev pins\n  --migrations-dir DIR   Explicit directory of to-X.Y.Z.blood migration files\n  --std-store DIR        Explicit BLOOD_STD_STORE directory containing sysroot.k2\n  --json                 Emit structured JSON output\n"
+        "up" => "Usage: transfusion up [dir] [options]\n\nTransactional Blood toolchain upgrade with external 0700 BLAKE3 journal, rollback, and verification gates.\n\nOptions:\n  --from X.Y.Z           Baseline version override for unpinned historical manifests\n  --to X.Y.Z             Target Blood version (default: auto-detected from <blood> --version)\n  --blood BIN            Target Blood compiler executable\n  --old-blood BIN        Baseline Blood compiler for --ratchet\n  --ratchet              Run ABBA parity/latency/size ratchet between old and upgraded binary\n  --card FILE.svg        Write static pure-Blood SVG Upgrade Card\n  --report FILE.json     Write UpgradeReport JSON\n  --emit-packets FILE    Write structured FixPacket JSON\n  --public               Redact private paths/identifiers in outputs\n  --allow-dirty          Allow running on a dirty git working tree\n  --allow-cap-widening   Approve declarative capability widenings (e.g. .Random for bsqlite/sql.sqlite/crypto.awslc)\n  --allow-local-git      Permit local file:// Git dependencies\n  --refresh-pins         Atomically update stale local Git 40-hex rev pins inside the journal\n  --migrations-dir DIR   Explicit directory of to-X.Y.Z.blood migration files\n  --std-store DIR        Explicit BLOOD_STD_STORE directory containing sysroot.k2\n  --offline              Run blood pkg update --offline\n  --skip-tests           Skip blood test gate\n  --json                 Emit structured JSON output\n"
+        "verify" => "Usage: transfusion verify [dir] [options]\n\nStandalone isolated verification (blood check + strict-JSON lint + test in scratch --db).\n\nOptions:\n  --blood BIN            Blood compiler executable\n  --allow-local-git      Permit local file:// Git dependencies\n  --std-store DIR        Explicit BLOOD_STD_STORE directory\n  --skip-tests           Skip blood test gate\n  --offline              Run offline\n  --json                 Emit structured JSON output\n"
+        "undo" => "Usage: transfusion undo [dir] [--json]\n\nRoll back the last committed transfusion upgrade if the write-set digests are untouched.\n"
+        "card" => "Usage: transfusion card <report.json> [--svg FILE.svg] [--markdown] [--public]\n\nRender an UpgradeReport JSON into terminal ASCII, Markdown, or a 1200x630 static SVG Upgrade Card.\n"
+        "surface-diff" => "Usage: transfusion surface-diff --old <old.sig> --new <new.sig> [--polyfills <POLYFILLS.md>] [--scan-polyfills <dir>] [--json]\n\nDiff two Blood stdlib signature snapshots and report removed/changed APIs and polyfill hits.\n"
+        "fleet-scan" => "Usage: transfusion fleet-scan --blood <bin> --repos <dir>... [--alias dep=repo...] [--frozen] [--timeout-secs N] [--json]\n\nScan multiple Blood repositories in isolated read-only scratch DBs and aggregate compiler diagnostics.\n"
+        "skill-doctest" => "Usage: transfusion skill-doctest --blood <bin> --paths <path>... [--toolchain VER] [--json]\n\nExtract and type-check fenced ```blood code blocks from Markdown skills and docs.\n"
+        "canary" => "Usage: transfusion canary --blood <bin> [--toolchain VER] [--timeout-secs N] [--json]\n\nRun built-in Pure Blood compiler sanity probes against a candidate toolchain.\n"
+        "ratchet" => "Usage: transfusion ratchet --old-bin <path> --new-bin <path> [options]\n\nRun ABBA interleaved parity, latency, and binary size ratchet between two executables.\n\nOptions:\n  --args ARG             Argument passed to both binaries (repeatable)\n  --stdin FILE           Pipe file bytes to stdin for both binaries\n  --stdin-text TEXT      Pipe inline UTF-8 text to stdin for both binaries\n  --runs 1..=1000        Timed ABBA pairs (default 6)\n  --max-regression-pct N Max median latency regression percent (default 15.0)\n  --max-size-growth-pct  Max binary size growth percent (default 25.0)\n  --abs-noise-floor-us N Absolute microsecond noise floor (default 500)\n  --allow-nonzero        Permit matching non-zero exit codes\n  --compare-json         Compare stdout as canonical RFC 8259 JSON\n  --ignore-stdout        Skip stdout comparison\n  --timeout-secs N       Per-run timeout in seconds (default 60)\n  --json                 Emit structured JSON output\n"
+        "codemod" => "Usage: transfusion codemod --repo <dir> --from <X.Y.Z> --to <X.Y.Z> [--blood <bin>] [--apply] [--json]\n\nApply or preview lossless toolchain pin updates and < 0.0.24 legacy syntax cleanups with rollback on check failure.\n"
+        _ => USAGE
+    }
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(text)
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(b.view_of())
+    if (r) is Result.Err(e) {
+        std.sys.Stdio.eprintln("stdout write error: ${transfusion.util.fmt_io_err(e)}")
+    }
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(text)
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_err_bytes(b.view_of())
+    if (r) is Result.Err(_) {
+        let _: u64 = 0
+    }
+}
+
+/// Encodes a fatal CLI/runtime error as a strict `{ "ok": false, "error": "..." }` JSON envelope.
+pub fn json_error_envelope(msg: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, false); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "error"); transfusion.json_emit.val_str(mut b, msg); transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}\n")
+    transfusion.json_emit.finish(move b)
+}
+
+priv fn emit_err(json: bool, msg: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if json {
+        write_out(json_error_envelope(msg))
+    } else {
+        std.sys.Stdio.eprintln("error: ${msg}")
+    }
+    code
+}
+
+priv fn usage_err(json: bool, msg: str) -> u8 needs { std.sys.Stdio } {
+    emit_err(json, msg, 2)
+}
+
+priv fn emit(json: bool, json_text: str, human: str) needs { std.sys.Stdio } {
+    if json {
+        write_out("${json_text}\n")
+    } else {
+        write_out(human)
+    }
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str) -> str fails { transfusion.util.MsgError } {
+    i += 1
+    if i >= args.len() {
+        fail transfusion.util.MsgError { msg: "missing value for ${flag}" }
+    }
+    args[i].clone()
+}
+
+priv fn parse_pos_u64(v: str, flag: str) -> u64 fails { transfusion.util.MsgError } {
+    let n = try { std.num.parse_u64(v)? } catch { _ => fail transfusion.util.MsgError { msg: "${flag} must be a positive integer" } }
+    if n == 0 {
+        fail transfusion.util.MsgError { msg: "${flag} must be a positive integer" }
+    }
+    n
+}
+
+priv fn parse_finite_f64(v: str, flag: str) -> f64 fails { transfusion.util.MsgError } {
+    let n = try { std.num.parse_f64(v)? } catch { _ => fail transfusion.util.MsgError { msg: "${flag} must be a finite number" } }
+    if !std.f64.is_finite(n) {
+        fail transfusion.util.MsgError { msg: "${flag} must be a finite number" }
+    }
+    n
+}
+
+priv fn read_cli_stdin_bytes(stdin_file: Option<str>, stdin_text: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if (stdin_file) is .Some(_) && (stdin_text) is .Some(_) {
+        fail transfusion.util.MsgError { msg: "use only one of --stdin or --stdin-text" }
+    }
+    if (stdin_text) is .Some(txt) {
+        return std.bytes.of_str(txt)
+    }
+    if (stdin_file) is .Some(sf) {
+        if sf.trim().is_empty() || transfusion.port_exec.has_nul_byte(sf) {
+            fail transfusion.util.MsgError { msg: "invalid --stdin file path" }
+        }
+        let rd = try { std.sys.Fs.read_regular_bounded_nofollow(sf, transfusion.util.MAX_CAPTURE_BYTES)? } catch {
+            e => fail transfusion.util.MsgError { msg: "failed to read --stdin '${sf}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        return std.bytes.Bytes.into_vec(move rd)
+    }
+    []
+}
+
+/// Entrypoint invoked by `main` using strict UTF-8 arg inspection (non-UTF-8 exits 2).
+pub fn run_env() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let opt_raw = std.sys.Env.arg_bytes(i)
+        let .Some(raw) = opt_raw else { break }
+        let s_res: Result<str, str> = try { Result.Ok(std.bytes.Bytes.to_str(raw)?) } catch { _ => Result.Err(std.bytes.Bytes.into_str_lossy(move raw)) }
+        match s_res {
+            Result.Ok(s) => args.push(s)
+            Result.Err(_) => {
+                std.sys.Stdio.eprintln("error: invalid UTF-8 in CLI argument")
+                return 2
+            }
+        }
+        i += 1
+    }
+    run_args(args.view_of())
+}
+
+/// Runs `transfusion` with explicit arguments and returns the exit code.
+pub fn run_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if args.len() == 0 {
+        write_err(USAGE)
+        return 2
+    }
+    let sub = args[0]
+    if sub == "-h" || sub == "--help" {
+        write_out(USAGE)
+        return 0
+    }
+    if sub == "help" {
+        if args.len() >= 2 {
+            write_out(subcommand_help(args[1]))
+        } else {
+            write_out(USAGE)
+        }
+        return 0
+    }
+    if sub == "-V" || sub == "--version" || sub == "version" {
+        write_out(VERSION_STR)
+        return 0
+    }
+    let rest: [str] = args[1..args.len()]
+    match sub {
+        "port" => cmd_port(rest)
+        "plan" => cmd_plan(rest)
+        "up" => cmd_up(rest)
+        "verify" => cmd_verify(rest)
+        "undo" => cmd_undo(rest)
+        "card" => cmd_card(rest)
+        "surface-diff" => cmd_surface_diff(rest)
+        "fleet-scan" => cmd_fleet_scan(rest)
+        "skill-doctest" => cmd_skill_doctest(rest)
+        "canary" => cmd_canary(rest)
+        "ratchet" => cmd_ratchet(rest)
+        "codemod" => cmd_codemod(rest)
+        other => {
+            if has_flag(rest, "--json") {
+                return usage_err(true, "unknown subcommand: ${other}")
+            }
+            std.sys.Stdio.eprintln("unknown subcommand: ${other}\n${USAGE}")
+            2
+        }
+    }
+}
+
+priv fn default_toolchain_for(blood: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    transfusion.up.query_blood_version(blood) ?? "0.0.30"
+}
+
+priv fn parse_alias(spec: str) -> (str, str) fails { transfusion.util.MsgError } {
+    let .Some(eq) = transfusion.util.find_opt(spec, "=") else {
+        fail transfusion.util.MsgError { msg: "--alias expects dep=repo, got '${spec}'" }
+    }
+    let lv: view str = spec[0..eq]
+    let rv: view str = spec[eq + 1..spec.len()]
+    let dep = lv.trim_view().to_owned()
+    let repo = rv.trim_view().to_owned()
+    if dep.is_empty() || repo.is_empty() {
+        fail transfusion.util.MsgError { msg: "--alias expects non-empty dep=repo, got '${spec}'" }
+    }
+    (dep, repo)
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let source: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let from_lang: Option<str> = .None
+    let donor_bin: Option<str> = .None
+    let donor_cmd: Option<str> = .None
+    let build_cmd: Option<str> = .None
+    let agent_cmd: Option<str> = .None
+    let single_args: Vec<str> = []
+    let raw_cases: Vec<Vec<str>> = []
+    let case_file: Option<str> = .None
+    let stdin_file: Option<str> = .None
+    let stdin_text: Option<str> = .None
+    let compare_json = false
+    let allow_nonzero = false
+    let check_stderr = true
+    let max_iters: Option<u64> = .None
+    let blood: Option<str> = .None
+    let pkg_name: Option<str> = .None
+    let caps_csv: Option<str> = .None
+    let card_svg: Option<str> = .None
+    let report_file: Option<str> = .None
+    let public_mode = has_flag(args, "--public")
+    let dry_run = false
+    let timeout_secs: Option<u64> = .None
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("port")); return 0
+        } else if a == "--out" {
+            if (out_dir) is .Some(_) { return usage_err(json, "duplicate --out flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--out")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => out_dir = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--from" {
+            if (from_lang) is .Some(_) { return usage_err(json, "duplicate --from flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--from")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => from_lang = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--donor-bin" {
+            if (donor_bin) is .Some(_) { return usage_err(json, "duplicate --donor-bin flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--donor-bin")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => donor_bin = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--donor-cmd" {
+            if (donor_cmd) is .Some(_) { return usage_err(json, "duplicate --donor-cmd flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--donor-cmd")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => donor_cmd = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--build-cmd" {
+            if (build_cmd) is .Some(_) { return usage_err(json, "duplicate --build-cmd flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--build-cmd")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => build_cmd = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--agent-cmd" {
+            if (agent_cmd) is .Some(_) { return usage_err(json, "duplicate --agent-cmd flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--agent-cmd")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => agent_cmd = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--stdin" {
+            if (stdin_file) is .Some(_) { return usage_err(json, "duplicate --stdin flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--stdin")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => stdin_file = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--stdin-text" {
+            if (stdin_text) is .Some(_) { return usage_err(json, "duplicate --stdin-text flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--stdin-text")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => stdin_text = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--args" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--args")?) } catch { e => Result.Err(e.msg) }
+            match v {
+                Result.Ok(s) => {
+                    if transfusion.port_exec.has_nul_byte(s) { return usage_err(json, "invalid NUL byte in --args") }
+                    single_args.push(s)
+                }
+                Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e })
+            }
+        } else if a == "--case" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--case")?) } catch { e => Result.Err(e.msg) }
+            match v {
+                Result.Ok(s) => {
+                    if transfusion.port_exec.has_nul_byte(s) { return usage_err(json, "invalid NUL byte in --case") }
+                    let parts: Vec<str> = if s.is_empty() { [] } else { s.split(",") }
+                    raw_cases.push(parts)
+                }
+                Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e })
+            }
+        } else if a == "--case-file" {
+            if (case_file) is .Some(_) { return usage_err(json, "duplicate --case-file flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--case-file")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => case_file = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--compare-json" {
+            compare_json = true
+        } else if a == "--allow-nonzero" {
+            allow_nonzero = true
+        } else if a == "--check-stderr" {
+            check_stderr = true
+        } else if a == "--ignore-stderr" {
+            check_stderr = false
+        } else if a == "--max-iters" {
+            if (max_iters) is .Some(_) { return usage_err(json, "duplicate --max-iters flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--max-iters")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--max-iters")?) } catch { e => Result.Err(e.msg) }
+            let nv = match n { Result.Ok(x) => x, Result.Err(_) => return usage_err(json, "--max-iters must be in 1..=20") }
+            if nv > transfusion.port_loop.MAX_PORT_ITERS { return usage_err(json, "--max-iters must be in 1..=20") }
+            max_iters = .Some(nv)
+        } else if a == "--blood" {
+            if (blood) is .Some(_) { return usage_err(json, "duplicate --blood flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--name" {
+            if (pkg_name) is .Some(_) { return usage_err(json, "duplicate --name flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--name")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => pkg_name = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--caps" {
+            if (caps_csv) is .Some(_) { return usage_err(json, "duplicate --caps flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--caps")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => caps_csv = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--card" {
+            if (card_svg) is .Some(_) { return usage_err(json, "duplicate --card flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--card")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => card_svg = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--report" {
+            if (report_file) is .Some(_) { return usage_err(json, "duplicate --report flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--report")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => report_file = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--public" {
+            public_mode = true
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--timeout-secs" {
+            if (timeout_secs) is .Some(_) { return usage_err(json, "duplicate --timeout-secs flag") }
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            let nv = match n { Result.Ok(x) => x, Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+            if nv > transfusion.port_loop.MAX_TIMEOUT_SECS { return usage_err(json, "--timeout-secs must be in 1..=${transfusion.port_loop.MAX_TIMEOUT_SECS}") }
+            timeout_secs = .Some(nv)
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && (source) is .None {
+            source = .Some(a.clone())
+        } else {
+            return usage_err(json, if public_mode { "invalid arguments" } else { "unknown flag for port: ${a}" })
+        }
+        i += 1
+    }
+    let (.Some(src_p), .Some(out_p)) = (source, out_dir) else {
+        return usage_err(json, "port requires <source_dir_or_file> and --out <blood_dir>")
+    }
+    if (donor_bin) is .Some(_) && (donor_cmd) is .Some(_) {
+        return usage_err(json, "use only one of --donor-bin or --donor-cmd")
+    }
+    let default_stdin = match (try read_cli_stdin_bytes(stdin_file.clone(), stdin_text)) {
+        Result.Ok(b) => b
+        Result.Err(e) => return usage_err(json, if public_mode { "invalid --stdin input" } else { e.msg })
+    }
+    let mode_count: u64 = (if single_args.len() > 0 { 1 } else { 0 }) + (if raw_cases.len() > 0 { 1 } else { 0 }) + (if (case_file) is .Some(_) { 1 } else { 0 })
+    if mode_count > 1 {
+        return usage_err(json, "use only one of --args, --case, or --case-file")
+    }
+    let cases: Vec<transfusion.port_detect.PortCase> = []
+    if single_args.len() > 0 {
+        cases.push(transfusion.port_detect.PortCase { name: "args", args: single_args, compare_json, allow_nonzero, stdin_bytes: default_stdin, env_vars: [], check_stderr })
+    } else if raw_cases.len() > 0 {
+        for ci in 0u64..raw_cases.len() {
+            cases.push(transfusion.port_detect.PortCase { name: "case-${ci + 1}", args: raw_cases[ci].clone(), compare_json, allow_nonzero, stdin_bytes: default_stdin.clone(), env_vars: [], check_stderr })
+        }
+    } else if (case_file) is .Some(cf) {
+        let defs = transfusion.port_loop.CaseDefaults { compare_json, allow_nonzero, check_stderr, stdin_bytes: default_stdin }
+        let parsed: Result<Vec<transfusion.port_detect.PortCase>, str> = try { Result.Ok(transfusion.port_loop.parse_case_file(cf, defs)?) } catch { e => Result.Err(e.msg) }
+        match parsed {
+            Result.Ok(cs) => { for c in cs { cases.push(c.clone()) } }
+            Result.Err(e) => return usage_err(json, if public_mode { "invalid --case-file" } else { e })
+        }
+    } else {
+        cases.push(transfusion.port_detect.PortCase { name: "default", args: [], compare_json, allow_nonzero, stdin_bytes: default_stdin, env_vars: [], check_stderr })
+    }
+    let opts = transfusion.port_loop.PortOptions {
+        source: src_p, out_dir: out_p, from_lang: from_lang ?? "auto", donor_bin, donor_cmd, build_cmd,
+        stdin_file, case_file, agent_cmd, cases,
+        max_iters: max_iters ?? 6, blood: blood ?? "blood", pkg_name, caps_csv: caps_csv ?? "Fs,Stdio,Env",
+        card_svg, report_file, public_mode, dry_run, timeout_secs: timeout_secs ?? 180,
+    }
+    let res: Result<transfusion.port_report.PortReport, transfusion.port_loop.PortError> = try { Result.Ok(transfusion.port_loop.run_port(opts)?) } catch { e => Result.Err(e) }
+    match res {
+        Result.Err(e) => {
+            if e.is_usage {
+                usage_err(json, if public_mode { "invalid port configuration" } else { e.msg })
+            } else {
+                emit_err(json, if public_mode { "port failed" } else { e.msg }, 1)
+            }
+        }
+        Result.Ok(report) => {
+            let out_rep = if public_mode { transfusion.port_report.sanitize_port_report_public(report) } else { report }
+            emit(json, transfusion.port_report.to_json(out_rep), transfusion.port_report.render_terminal(out_rep, public_mode))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_plan(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let dir = "."
+    let from_ver: Option<str> = .None
+    let to_ver: Option<str> = .None
+    let blood: Option<str> = .None
+    let out_file: Option<str> = .None
+    let offline = false
+    let allow_local_git = false
+    let refresh_pins = false
+    let migrations_dir: Option<str> = .None
+    let std_store: Option<str> = .None
+    let json = has_flag(args, "--json")
+    let saw_dir = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("plan")); return 0
+        } else if a == "--from" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--from")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => from_ver = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--to" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--to")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => to_ver = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--out" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--out")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => out_file = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--migrations-dir" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--migrations-dir")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => migrations_dir = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--std-store" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--std-store")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => std_store = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--allow-local-git" {
+            allow_local_git = true
+        } else if a == "--refresh-pins" {
+            refresh_pins = true
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && !saw_dir {
+            dir = a.clone()
+            saw_dir = true
+        } else {
+            return usage_err(json, "unknown flag for plan: ${a}")
+        }
+        i += 1
+    }
+    let opts = transfusion.up.PlanOptions {
+        dir,
+        from_ver,
+        to_ver,
+        blood,
+        out_file,
+        offline,
+        allow_local_git,
+        refresh_pins,
+        migrations_dir,
+        std_store,
+    }
+    let res: Result<transfusion.card.UpgradeReport, str> = try { Result.Ok(transfusion.up.run_plan(opts)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.card.to_json(report), transfusion.card.render_terminal_card(report, false))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_up(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let dir = "."
+    let from_ver: Option<str> = .None
+    let to_ver: Option<str> = .None
+    let blood: Option<str> = .None
+    let old_blood: Option<str> = .None
+    let ratchet = false
+    let card_svg: Option<str> = .None
+    let report_file: Option<str> = .None
+    let emit_packets: Option<str> = .None
+    let public_mode = has_flag(args, "--public")
+    let allow_dirty = false
+    let allow_cap_widening = false
+    let allow_local_git = false
+    let refresh_pins = false
+    let migrations_dir: Option<str> = .None
+    let std_store: Option<str> = .None
+    let offline = false
+    let skip_tests = false
+    let json = has_flag(args, "--json")
+    let saw_dir = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("up")); return 0
+        } else if a == "--from" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--from")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => from_ver = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--to" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--to")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => to_ver = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--old-blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--old-blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => old_blood = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--card" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--card")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => card_svg = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--report" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--report")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => report_file = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--emit-packets" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--emit-packets")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => emit_packets = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--migrations-dir" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--migrations-dir")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => migrations_dir = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--std-store" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--std-store")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => std_store = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--ratchet" {
+            ratchet = true
+        } else if a == "--public" {
+            public_mode = true
+        } else if a == "--allow-dirty" {
+            allow_dirty = true
+        } else if a == "--allow-cap-widening" {
+            allow_cap_widening = true
+        } else if a == "--allow-local-git" {
+            allow_local_git = true
+        } else if a == "--refresh-pins" {
+            refresh_pins = true
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "--skip-tests" {
+            skip_tests = true
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && !saw_dir {
+            dir = a.clone()
+            saw_dir = true
+        } else {
+            return usage_err(json, if public_mode { "invalid arguments" } else { "unknown flag for up: ${a}" })
+        }
+        i += 1
+    }
+    let opts = transfusion.up.UpOptions {
+        dir,
+        from_ver,
+        to_ver,
+        blood,
+        old_blood,
+        ratchet,
+        card_svg,
+        report_file,
+        emit_packets,
+        public_mode,
+        allow_dirty,
+        allow_cap_widening,
+        offline,
+        skip_tests,
+        allow_local_git,
+        refresh_pins,
+        migrations_dir,
+        std_store,
+    }
+    let res: Result<transfusion.card.UpgradeReport, str> = try { Result.Ok(transfusion.up.run_up(opts)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, if public_mode { "upgrade failed" } else { e })
+        Result.Ok(report) => {
+            let out_rep = if public_mode { transfusion.card.sanitize_report_public(report) } else { report }
+            emit(json, transfusion.card.to_json(out_rep), transfusion.card.render_terminal_card(report, public_mode))
+            if report.ok { 0 } else if report.status == "rollback_incomplete" { 3 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_verify(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let dir = "."
+    let blood: Option<str> = .None
+    let skip_tests = false
+    let offline = false
+    let allow_local_git = false
+    let std_store: Option<str> = .None
+    let json = has_flag(args, "--json")
+    let saw_dir = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("verify")); return 0
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--std-store" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--std-store")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => std_store = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--allow-local-git" {
+            allow_local_git = true
+        } else if a == "--skip-tests" {
+            skip_tests = true
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && !saw_dir {
+            dir = a.clone()
+            saw_dir = true
+        } else {
+            return usage_err(json, "unknown flag for verify: ${a}")
+        }
+        i += 1
+    }
+    let opts = transfusion.up.VerifyOptions { dir, blood, skip_tests, offline, allow_local_git, std_store }
+    let res: Result<transfusion.card.UpgradeReport, str> = try { Result.Ok(transfusion.up.run_verify(opts)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.card.to_json(report), transfusion.card.render_terminal_card(report, false))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_undo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = "."
+    let json = has_flag(args, "--json")
+    let saw_dir = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("undo")); return 0
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && !saw_dir {
+            dir = a.clone()
+            saw_dir = true
+        } else {
+            return usage_err(json, "unknown flag for undo: ${a}")
+        }
+        i += 1
+    }
+    let res: Result<transfusion.card.UpgradeReport, str> = try { Result.Ok(transfusion.up.run_undo(dir)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.card.to_json(report), transfusion.card.render_terminal_card(report, false))
+            if report.ok { 0 } else { 3 }
+        }
+    }
+}
+
+priv fn cmd_card(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report_path: Option<str> = .None
+    let svg_path: Option<str> = .None
+    let markdown = false
+    let public_mode = has_flag(args, "--public")
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("card")); return 0
+        } else if a == "--svg" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--svg")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => svg_path = .Some(s), Result.Err(e) => return usage_err(json, if public_mode { "invalid arguments" } else { e }) }
+        } else if a == "--markdown" {
+            markdown = true
+        } else if a == "--public" {
+            public_mode = true
+        } else if a == "--json" {
+            json = true
+        } else if !a.starts_with("-") && (report_path) is .None {
+            report_path = .Some(a.clone())
+        } else {
+            return usage_err(json, if public_mode { "invalid arguments" } else { "unknown flag for card: ${a}" })
+        }
+        i += 1
+    }
+    let .Some(rp) = report_path else {
+        return usage_err(json, "card requires <report.json>")
+    }
+    let raw_res: Result<str, str> = try { Result.Ok(std.sys.Fs.read_text(rp)?) } catch {
+        std.sys.IoError { kind, path, .. } => Result.Err(if public_mode { "failed to read report" } else { "failed to read ${path}: ${std.sys.IoKind.message(kind)}" })
+        Malformed { .. } => Result.Err(if public_mode { "report file is not valid UTF-8" } else { "report file is not valid UTF-8: ${rp}" })
+    }
+    let Result.Ok(raw) = raw_res else {
+        let em = match raw_res { Result.Err(m) => m, _ => "read error" }
+        return usage_err(json, em)
+    }
+    let rep_res: Result<transfusion.card.UpgradeReport, str> = try { Result.Ok(transfusion.card.from_json(raw)?) } catch { e => Result.Err(e.msg) }
+    let Result.Ok(report) = rep_res else {
+        let em = if public_mode { "invalid report json" } else { match rep_res { Result.Err(m) => m, _ => "invalid report" } }
+        return usage_err(json, em)
+    }
+    if (svg_path) is .Some(sp) {
+        let svg = transfusion.card.render_svg_card(report, public_mode)
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(sp, std.bytes.of_str(svg).view_of(), .Some(420u32))
+        if (wr) is Result.Err(e) {
+            return usage_err(json, if public_mode { "failed to write artifact" } else { "failed to write svg ${sp}: ${transfusion.util.fmt_io_err(e)}" })
+        }
+    }
+    if json {
+        let out_rep = if public_mode { transfusion.card.sanitize_report_public(report) } else { report }
+        write_out("${transfusion.card.to_json(out_rep)}\n")
+    } else if markdown {
+        write_out(transfusion.card.render_markdown(report, public_mode))
+    } else {
+        write_out(transfusion.card.render_terminal_card(report, public_mode))
+    }
+    0
+}
+
+priv fn cmd_surface_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let old_path: Option<str> = .None
+    let new_path: Option<str> = .None
+    let polyfills: Option<str> = .None
+    let scan_polyfills: Option<str> = .None
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("surface-diff")); return 0
+        } else if a == "--old" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--old")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => old_path = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--new" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--new")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => new_path = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--polyfills" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--polyfills")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => polyfills = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--scan-polyfills" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--scan-polyfills")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => scan_polyfills = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for surface-diff: ${a}")
+        }
+        i += 1
+    }
+    let (.Some(old_p), .Some(new_p)) = (old_path, new_path) else {
+        return usage_err(json, "surface-diff requires --old and --new")
+    }
+    let res: Result<transfusion.surface_diff.SurfaceDiffReport, str> = try { Result.Ok(transfusion.surface_diff.run_surface_diff(old_p, new_p, polyfills, scan_polyfills)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            let has_findings = report.removed.len() > 0 || report.changed.len() > 0 || report.unparsed_lines.len() > 0
+            emit(json, transfusion.surface_diff.to_json(report), transfusion.surface_diff.format_human(report))
+            if has_findings { 1 } else { 0 }
+        }
+    }
+}
+
+priv fn cmd_fleet_scan(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let blood = "blood"
+    let repos: Vec<str> = []
+    let aliases: Vec<(str, str)> = []
+    let timeout_secs: u64 = 120
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("fleet-scan")); return 0
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = s, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--repos" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--repos")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => repos.push(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--alias" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--alias")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let pr: Result<(str, str), str> = try { Result.Ok(parse_alias(s)?) } catch { e => Result.Err(e.msg) }
+            match pr { Result.Ok(pair) => aliases.push(pair), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--timeout-secs" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            match n { Result.Ok(nv) => timeout_secs = nv, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--frozen" {
+            // Accepted for compatibility; fleet-scan always enforces --frozen --offline.
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for fleet-scan: ${a}")
+        }
+        i += 1
+    }
+    if repos.len() == 0 {
+        return usage_err(json, "fleet-scan requires at least one --repos <dir>")
+    }
+    let res: Result<transfusion.fleet_scan.FleetScanReport, str> = try { Result.Ok(transfusion.fleet_scan.run_fleet_scan_with_aliases(blood, repos.view_of(), timeout_secs, aliases.view_of())?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.fleet_scan.to_json(report), transfusion.fleet_scan.format_human(report))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_skill_doctest(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let blood = "blood"
+    let paths: Vec<str> = []
+    let toolchain_opt: Option<str> = .None
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("skill-doctest")); return 0
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = s, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--paths" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--paths")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => paths.push(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--toolchain" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--toolchain")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => toolchain_opt = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for skill-doctest: ${a}")
+        }
+        i += 1
+    }
+    if paths.len() == 0 {
+        return usage_err(json, "skill-doctest requires at least one --paths <file-or-dir>")
+    }
+    let toolchain = match toolchain_opt { .Some(t) => t, .None => default_toolchain_for(blood) }
+    let res: Result<transfusion.skill_doctest.SkillDoctestReport, str> = try { Result.Ok(transfusion.skill_doctest.run_skill_doctest(blood, paths.view_of(), toolchain)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.skill_doctest.to_json(report), transfusion.skill_doctest.format_human(report))
+            if report.failed == 0 { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_canary(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let blood = "blood"
+    let toolchain_opt: Option<str> = .None
+    let timeout_secs: u64 = 60
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("canary")); return 0
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = s, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--toolchain" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--toolchain")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => toolchain_opt = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--timeout-secs" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            match n { Result.Ok(nv) => timeout_secs = nv, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for canary: ${a}")
+        }
+        i += 1
+    }
+    let toolchain = match toolchain_opt { .Some(t) => t, .None => default_toolchain_for(blood) }
+    let report = transfusion.canary.run_canary(blood, toolchain, timeout_secs)
+    emit(json, transfusion.canary.to_json(report), transfusion.canary.format_human(report))
+    if report.failed == 0 { 0 } else { 1 }
+}
+
+priv fn cmd_ratchet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let old_bin: Option<str> = .None
+    let new_bin: Option<str> = .None
+    let run_args: Vec<str> = []
+    let stdin_file: Option<str> = .None
+    let stdin_text: Option<str> = .None
+    let runs: u64 = 6
+    let max_regression_pct: f64 = 15.0
+    let max_size_growth_pct: f64 = 25.0
+    let abs_noise_floor_us: u64 = transfusion.ratchet.DEFAULT_ABS_NOISE_FLOOR_US
+    let allow_nonzero = false
+    let compare_json = false
+    let ignore_stdout = false
+    let timeout_secs: u64 = 60
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("ratchet")); return 0
+        } else if a == "--old-bin" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--old-bin")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => old_bin = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--new-bin" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--new-bin")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => new_bin = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--args" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--args")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => run_args.push(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--stdin" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--stdin")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => stdin_file = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--stdin-text" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--stdin-text")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => stdin_text = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--runs" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--runs")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--runs")?) } catch { e => Result.Err(e.msg) }
+            let nv = match n { Result.Ok(x) => x, Result.Err(_) => return usage_err(json, "--runs must be an integer in 1..=1000") }
+            if nv > transfusion.ratchet.MAX_RUNS { return usage_err(json, "--runs must be an integer in 1..=1000") }
+            runs = nv
+        } else if a == "--max-regression-pct" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--max-regression-pct")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<f64, str> = try { Result.Ok(parse_finite_f64(s, "--max-regression-pct")?) } catch { e => Result.Err(e.msg) }
+            match n { Result.Ok(x) => max_regression_pct = x, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--max-size-growth-pct" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--max-size-growth-pct")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<f64, str> = try { Result.Ok(parse_finite_f64(s, "--max-size-growth-pct")?) } catch { e => Result.Err(e.msg) }
+            match n { Result.Ok(x) => max_size_growth_pct = x, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--abs-noise-floor-us" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--abs-noise-floor-us")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<u64, str> = try { Result.Ok(std.num.parse_u64(s)?) } catch { _ => Result.Err("--abs-noise-floor-us must be a non-negative integer") }
+            match n { Result.Ok(nv) => abs_noise_floor_us = nv, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--allow-nonzero" {
+            allow_nonzero = true
+        } else if a == "--timeout-secs" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            let s = match v { Result.Ok(sv) => sv, Result.Err(e) => return usage_err(json, e) }
+            let n: Result<u64, str> = try { Result.Ok(parse_pos_u64(s, "--timeout-secs")?) } catch { e => Result.Err(e.msg) }
+            match n { Result.Ok(nv) => timeout_secs = nv, Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--compare-json" {
+            compare_json = true
+        } else if a == "--ignore-stdout" {
+            ignore_stdout = true
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for ratchet: ${a}")
+        }
+        i += 1
+    }
+    let (.Some(old_b), .Some(new_b)) = (old_bin, new_bin) else {
+        return usage_err(json, "ratchet requires --old-bin and --new-bin")
+    }
+    let stdin_bytes = match (try read_cli_stdin_bytes(stdin_file, stdin_text)) {
+        Result.Ok(b) => b
+        Result.Err(e) => return usage_err(json, e.msg)
+    }
+    let cfg = transfusion.ratchet.RatchetConfig {
+        old_bin: old_b,
+        new_bin: new_b,
+        args: run_args,
+        runs,
+        max_regression_pct,
+        max_size_growth_pct,
+        compare_json,
+        ignore_stdout,
+        timeout_secs,
+        allow_nonzero,
+        abs_noise_floor_us,
+        stdin_bytes,
+    }
+    let res: Result<transfusion.ratchet.RatchetReport, str> = try { Result.Ok(transfusion.ratchet.run_ratchet(cfg)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => usage_err(json, e)
+        Result.Ok(report) => {
+            emit(json, transfusion.ratchet.to_json(report), transfusion.ratchet.format_human(report))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_codemod(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let repo: Option<str> = .None
+    let from_v: Option<str> = .None
+    let to_v: Option<str> = .None
+    let blood: Option<str> = .None
+    let apply = false
+    let json = has_flag(args, "--json")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out(subcommand_help("codemod")); return 0
+        } else if a == "--repo" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--repo")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => repo = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--from" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--from")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => from_v = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--to" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--to")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => to_v = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--blood" {
+            let v: Result<str, str> = try { Result.Ok(take_val(args, mut i, "--blood")?) } catch { e => Result.Err(e.msg) }
+            match v { Result.Ok(s) => blood = .Some(s), Result.Err(e) => return usage_err(json, e) }
+        } else if a == "--apply" {
+            apply = true
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usage_err(json, "unknown flag for codemod: ${a}")
+        }
+        i += 1
+    }
+    let (.Some(repo_p), .Some(fv), .Some(tv)) = (repo, from_v, to_v) else {
+        return usage_err(json, "codemod requires --repo, --from, and --to")
+    }
+    let vf: Result<(), str> = try { transfusion.codemod.validate_semver(fv)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+    if (vf) is Result.Err(e) { return usage_err(json, e) }
+    let vt: Result<(), str> = try { transfusion.codemod.validate_semver(tv)?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+    if (vt) is Result.Err(e) { return usage_err(json, e) }
+    let res: Result<transfusion.codemod.CodemodReport, str> = try { Result.Ok(transfusion.codemod.run_codemod(repo_p, fv, tv, blood, apply)?) } catch { e => Result.Err(e.msg) }
+    match res {
+        Result.Err(e) => {
+            let code: u8 = if e.starts_with("invalid UTF-8") { 1 } else { 2 }
+            emit_err(json, e, code)
+        }
+        Result.Ok(report) => {
+            emit(json, transfusion.codemod.to_json(report), transfusion.codemod.format_human(report))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}

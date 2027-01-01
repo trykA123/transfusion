@@ -1,0 +1,574 @@
+namespace transfusion.fix_packets
+
+/// Current schema version for structured `FixPacket` JSON artifacts.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Actionable diagnostic or blocker packet emitted for operators and agents.
+pub struct FixPacket {
+    pub schema_version: u64,
+    pub packet_id: str,
+    pub category: str,
+    pub code: str,
+    pub file: Option<str>,
+    pub line: Option<u64>,
+    pub col: Option<u64>,
+    pub message: str,
+    pub rule: str,
+    pub suggestion: str,
+    pub cap_impact: str,
+    pub verify_cmd: str,
+}
+
+/// Computes a deterministic 16-hex-char BLAKE3 identifier for a fix packet.
+pub fn compute_packet_id(category: str, code: str, file: Option<str>, line: Option<u64>, message: str) -> str {
+    let f = file ?? ""
+    let ln = if (line) is .Some(v) { "${v}" } else { "" }
+    let key = "${category}\0${code}\0${f}\0${ln}\0${message}"
+    let digest = std.hash.blake3(std.bytes.of_str(key).view_of())
+    let hex = std.enc.hex_32(digest)
+    let short: view str = hex[0..16]
+    short.to_owned()
+}
+
+/// Constructs a `FixPacket` blocking unapproved capability/FFI widening.
+pub fn make_cap_widening_packet(manifest_path: str, widening: transfusion.manifest_ast.CapWidening) -> FixPacket {
+    let msg = "${widening.target}.${widening.field} adds ${widening.added}"
+    let code = "cap_widening_required"
+    let category = "cap_widening_required"
+    FixPacket {
+        schema_version: SCHEMA_VERSION,
+        packet_id: compute_packet_id(category, code, .Some(manifest_path.clone()), .None, msg),
+        category,
+        code,
+        file: .Some(manifest_path.clone()),
+        line: .None,
+        col: .None,
+        message: msg,
+        rule: "manifest_cap_monotonicity",
+        suggestion: "Review the requested capability widening; if intentional, re-run with --allow-cap-widening.",
+        cap_impact: "widening:${widening.target}.${widening.field}+${widening.added}",
+        verify_cmd: "transfusion verify .",
+    }
+}
+
+/// Structured fields for constructing a stage-level `FixPacket`.
+pub struct StagePacketSpec {
+    pub category: str,
+    pub code: str,
+    pub file: Option<str> = .None,
+    pub message: str,
+    pub rule: str,
+    pub suggestion: str,
+    pub verify_cmd: str,
+}
+
+/// Constructs a structured `FixPacket` for any stage failure (`preflight`, `pkg_update`, `rewrite`, `lint`, `test`, etc.).
+pub fn make_stage_packet(spec: StagePacketSpec) -> FixPacket {
+    let eff_msg = if spec.message.trim().is_empty() {
+        "${spec.category}: ${spec.code}"
+    } else {
+        spec.message.clone()
+    }
+    FixPacket {
+        schema_version: SCHEMA_VERSION,
+        packet_id: compute_packet_id(spec.category, spec.code, spec.file, .None, eff_msg),
+        category: spec.category.clone(),
+        code: spec.code.clone(),
+        file: spec.file.clone(),
+        line: .None,
+        col: .None,
+        message: eff_msg,
+        rule: spec.rule.clone(),
+        suggestion: spec.suggestion.clone(),
+        cap_impact: "none",
+        verify_cmd: spec.verify_cmd.clone(),
+    }
+}
+
+/// Extracts an embedded Blood compiler migration hint (`; in <ver>: ...`) from a diagnostic message/raw text.
+pub fn extract_compiler_migration_hint(msg: str, raw: str) -> Option<str> {
+    let sources: Vec<str> = [msg.clone(), raw.clone()]
+    for s in sources {
+        let low = std.text.ascii_lower_str(s)
+        if (transfusion.util.find_opt(low, "; in ")) is .Some(idx) {
+            let start = idx + 2
+            let end = start
+            while end < s.len() && s.byte(end) != 10u8 && s.byte(end) != 13u8 {
+                end += 1
+            }
+            if end > start {
+                let v: view str = s[start..end]
+                let hint = v.to_owned().trim()
+                if !hint.is_empty() {
+                    return .Some(hint)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts an actionable dependency capability requirement hint from `authority approval required` / `requires caps:` messages.
+pub fn extract_authority_cap_hint(msg: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(msg)
+    if !(low.contains("authority approval required") || low.contains("requires caps:")) {
+        return .None
+    }
+    let dep_name = ""
+    if (transfusion.util.find_opt(low, "dependency '")) is .Some(di) {
+        let s = di + 12
+        let e = s
+        while e < msg.len() && msg.byte(e) != 39u8 { e += 1 }
+        if e > s {
+            let dv: view str = msg[s..e]
+            dep_name = dv.to_owned()
+        }
+    }
+    let req_caps = ""
+    if (transfusion.util.find_opt(low, "requires caps:")) is .Some(ci) {
+        let s = ci + 14
+        let e = s
+        while e < msg.len() && msg.byte(e) != 10u8 && msg.byte(e) != 13u8 { e += 1 }
+        if e > s {
+            let cv: view str = msg[s..e]
+            req_caps = cv.to_owned().trim()
+        }
+    }
+    if !dep_name.is_empty() && !req_caps.is_empty() {
+        return .Some("Update Dep { name: \"${dep_name}\", caps: ${req_caps} } in package.blood (or re-run with --allow-cap-widening if supported by a migration rule).")
+    }
+    if !req_caps.is_empty() {
+        return .Some("Add the required capabilities (${req_caps}) to the dependency declaration in package.blood and review security impact.")
+    }
+    .Some("Review the dependency capability approval error and add the required caps to Dep { name: \"...\", caps: [...] } in package.blood.")
+}
+
+priv fn classify_diagnostic_with_variant(
+    diag: transfusion.fleet_diag.Diagnostic,
+    toolchain_variant: Option<str>,
+) -> (str, str, str, str) {
+    let lower_msg = std.text.ascii_lower_str(diag.message)
+    let lower_raw = std.text.ascii_lower_str(diag.raw)
+    let lower_code = std.text.ascii_lower_str(diag.code)
+
+    if lower_code == "local_git_disallowed"
+        || lower_raw.contains("blood_pkg_allow_local")
+        || lower_raw.contains("local git url")
+        || lower_raw.contains("only direct root dependencies may use local paths")
+    {
+        return (
+            "local_git_policy",
+            "local_git_dependency_policy",
+            "Re-run with --allow-local-git (sets BLOOD_PKG_ALLOW_LOCAL=1) to permit local file:// Git dependencies.",
+            "none",
+        )
+    }
+    if lower_code == "migrations_missing" || lower_raw.contains("no bundled migrations directory found") {
+        return (
+            "toolchain_config",
+            "rewrite_migrations_dir",
+            "Pass --migrations-dir <PATH> pointing to a directory of to-X.Y.Z.blood migration files.",
+            "none",
+        )
+    }
+    if lower_code == "std_store_invalid" || lower_raw.contains("sysroot.k2") {
+        return (
+            "toolchain_config",
+            "toolchain_std_store_pairing",
+            "Pass --std-store <PATH> pointing to the compiler's matching std-store directory containing sysroot.k2.",
+            "none",
+        )
+    }
+    if lower_msg.contains("cap_widening_required") || lower_code == "cap_widening_required" {
+        return (
+            "cap_widening_required",
+            "manifest_cap_monotonicity",
+            "Review the new capability or allow_ffi grant; re-run with --allow-cap-widening only if approved.",
+            "widening",
+        )
+    }
+    if (extract_authority_cap_hint(diag.raw)) is .Some(auth_hint) {
+        return (
+            "cap_widening_required",
+            "manifest_cap_monotonicity",
+            auth_hint,
+            "widening",
+        )
+    }
+    if lower_code == "unbound_name" && (lower_msg.contains("std.sys.") || lower_raw.contains("std.sys.")) {
+        if (extract_compiler_migration_hint(diag.message, diag.raw)) is .Some(chint) {
+            return (
+                "compile_error",
+                "unbound_name",
+                "Compiler migration hint: ${chint}",
+                "none",
+            )
+        }
+        let hint = if toolchain_variant == .Some("stock") {
+            "Stock Blood stdlib does not define this std.sys.* symbol; if this repo targets a compiler fork, pass --blood <fork-compiler> (or bloodx) paired with its matching --std-store."
+        } else {
+            "Missing std.sys.* symbol in active stdlib; verify --blood and --std-store match this repository's target compiler (stock vs fork)."
+        }
+        return (
+            "stdlib_mismatch",
+            "toolchain_stdlib_pairing",
+            hint,
+            "none",
+        )
+    }
+    if lower_code == "unbound_name" {
+        let sug = match extract_compiler_migration_hint(diag.message, diag.raw) {
+            .Some(chint) => "Compiler migration hint: ${chint}"
+            .None => "Check the symbol name, module import, and target toolchain stdlib or dependency version."
+        }
+        return (
+            "compile_error",
+            "unbound_name",
+            sug,
+            "none",
+        )
+    }
+    if lower_code == "discover_failed" && (lower_raw.contains("package.lock") || lower_raw.contains("pkg update")) {
+        return (
+            "pkg_update",
+            "lockfile_out_of_date",
+            "Refresh the workspace lockfile for the target toolchain (pass --refresh-pins for stale local Git pins, or run blood pkg update).",
+            "none",
+        )
+    }
+    if lower_code == "pkg_update_failed" {
+        return (
+            "pkg_update",
+            "pkg_update_failed",
+            "Inspect dependency pins and lockfile resolution; pass --allow-local-git for local repos, --refresh-pins for stale commits, or omit --offline to fetch.",
+            "none",
+        )
+    }
+    if lower_code == "lint_failed" {
+        return (
+            "lint_error",
+            "blood_lint_gate",
+            "Run blood lint to inspect and resolve reported lint errors before re-running.",
+            "none",
+        )
+    }
+    if lower_code == "test_failed" {
+        return (
+            "test_error",
+            "blood_test_gate",
+            "Inspect failing test output and fix regressions before re-running.",
+            "none",
+        )
+    }
+    if lower_raw.contains("pub impl") || lower_raw.contains("priv impl") || (lower_raw.contains("impl") && lower_raw.contains("visibility")) {
+        return (
+            "impl_visibility",
+            "blood_0_0_29_impl_visibility",
+            "Remove visibility modifier from impl declarations (impl blocks inherit visibility from their type/trait).",
+            "none",
+        )
+    }
+    if lower_raw.contains("@sealed") || lower_raw.contains("sealed") && lower_raw.contains("attr") {
+        return (
+            "sealed_attr",
+            "blood_0_0_29_sealed_attr",
+            "Update @sealed usage to match the target compiler attribute syntax or remove unsupported @sealed modifiers.",
+            "none",
+        )
+    }
+    if lower_raw.contains("std.os.libc") || lower_raw.contains("from_raw") && lower_raw.contains("libc") || lower_raw.contains("watch") && lower_raw.contains("libc") {
+        return (
+            "libc_effect_required",
+            "blood_0_0_29_os_libc_effect",
+            "Add needs { std.os.Libc } to callers of std.os.from_raw / watch APIs or migrate to a granular std.sys service.",
+            "effect:std.os.Libc",
+        )
+    }
+    if lower_raw.contains("open_client") || lower_raw.contains("groups:") && lower_raw.contains("tls") {
+        return (
+            "signature_mismatch",
+            "blood_0_0_29_tls_open_client_groups",
+            "Pass groups: [] (or explicit named TLS groups) to tls.Tls.open_client.",
+            "none",
+        )
+    }
+    if lower_raw.contains("yaml.doc.parse") || (lower_raw.contains("yaml") && lower_raw.contains("doc") && lower_raw.contains("parse")) {
+        return (
+            "signature_mismatch",
+            "blood_0_0_29_yaml_doc_parse",
+            "Update yaml.Doc.parse* call sites to the 0.0.29+ signature and verify EmitOptions.indent is explicit.",
+            "none",
+        )
+    }
+    if lower_raw.contains("colstatsresult") || lower_raw.contains("parquet.colstats") {
+        return (
+            "signature_mismatch",
+            "blood_0_0_29_parquet_col_stats",
+            "Update parquet statistics handling to match parquet.ColStatsResult.",
+            "none",
+        )
+    }
+    if lower_raw.contains("ui.tokens") {
+        return (
+            "signature_mismatch",
+            "blood_0_0_29_missing_ui_tokens",
+            "Add Dep { name: \"ui.tokens\", source: .Blood, caps: [] } to package.blood (pkg/ui/tokens is a separate package in Blood 0.0.29+).",
+            "none",
+        )
+    }
+    if lower_code == "cannot_mutate_immutable_borrow" || lower_raw.contains("cannot_mutate_immutable_borrow") {
+        return (
+            "borrow_escape",
+            "blood_immutable_borrow_mutation",
+            "Read-only borrow parameters cannot be mutated; pass `mut` on the parameter/call site or clone into a local binding before mutating.",
+            "none",
+        )
+    }
+    if lower_code == "sealed_field_read" || lower_raw.contains("sealed_field_read") {
+        return (
+            "visibility_error",
+            "blood_sealed_field_access",
+            "Direct cross-package read of a private/sealed struct field is forbidden; use the type's public accessor method instead.",
+            "none",
+        )
+    }
+    if lower_code == "unreachable_catch_arm" || lower_raw.contains("unreachable_catch_arm") {
+        return (
+            "compile_error",
+            "blood_unreachable_catch_arm",
+            "Remove the unreachable catch arm (or replace trivial fallback handling with `??`) now that the callee's error set narrowed.",
+            "none",
+        )
+    }
+    if lower_code == "view_escapes" || lower_raw.contains("view_escapes") || lower_raw.contains("lent local") || lower_raw.contains("inline slot borrow") {
+        return (
+            "borrow_escape",
+            "blood_0_0_30_lent_local_rebind",
+            "Bind the replacement value to a fresh local, finish reading the inline borrow before reassigning, or .clone() when it must outlive the rebind.",
+            "none",
+        )
+    }
+    if (extract_compiler_migration_hint(diag.message, diag.raw)) is .Some(chint) {
+        return (
+            "compile_error",
+            "compiler_diagnostic",
+            "Compiler migration hint: ${chint}",
+            "none",
+        )
+    }
+    (
+        "compile_error",
+        "compiler_diagnostic",
+        "Inspect the diagnostic location and align the code with the target toolchain signature.",
+        "none",
+    )
+}
+
+/// Extracts an optional column number from the right-most valid `:<line>:<col>` occurrence
+/// so colons inside paths and equal line/col numbers (e.g. `app.blood:12:12: error`) parse accurately.
+priv fn extract_col(raw: str, line_opt: Option<u64>) -> Option<u64> {
+    let .Some(line_num) = line_opt else { return .None }
+    let needle = ":${line_num}:"
+    let nl = needle.len()
+    let best: Option<u64> = .None
+    for ln in raw.lines() {
+        let s = ln.trim()
+        if s.len() < nl { continue }
+        let pos = s.len() - nl
+        loop {
+            if transfusion.util.starts_with_at(s, pos, needle) {
+                let start = pos + nl
+                let end = start
+                while end < s.len() && transfusion.util.is_ascii_digit(s.byte(end)) {
+                    end += 1
+                }
+                if end > start {
+                    let at_boundary = end == s.len()
+                        || transfusion.util.is_ascii_ws(s.byte(end))
+                        || s.byte(end) == 58
+                        || s.byte(end) == 41
+                        || s.byte(end) == 44
+                    if at_boundary {
+                        let v: view str = s[start..end]
+                        let parsed: Option<u64> = try { .Some(std.num.parse_u64(v.to_owned())?) } catch { Malformed { .. } => .None, std.Overflow { .. } => .None }
+                        if (parsed) is .Some(col_n) {
+                            best = .Some(col_n)
+                            break
+                        }
+                    }
+                }
+            }
+            if pos == 0 { break }
+            pos -= 1
+        }
+    }
+    best
+}
+
+/// Converts a compiler diagnostic into a structured `FixPacket` with optional toolchain variant context.
+pub fn from_diagnostic_with_variant(
+    diag: transfusion.fleet_diag.Diagnostic,
+    toolchain_variant: Option<str>,
+) -> FixPacket {
+    let (category, rule, suggestion, cap_impact) = classify_diagnostic_with_variant(diag, toolchain_variant)
+    let col = extract_col(diag.raw, diag.line)
+    let id = compute_packet_id(category, diag.code, diag.file, diag.line, diag.message)
+    FixPacket {
+        schema_version: SCHEMA_VERSION,
+        packet_id: id,
+        category,
+        code: diag.code.clone(),
+        file: diag.file.clone(),
+        line: diag.line,
+        col,
+        message: diag.message.clone(),
+        rule,
+        suggestion,
+        cap_impact,
+        verify_cmd: "transfusion verify .",
+    }
+}
+
+/// Converts a compiler diagnostic into a structured `FixPacket`.
+pub fn from_diagnostic(diag: transfusion.fleet_diag.Diagnostic) -> FixPacket {
+    from_diagnostic_with_variant(diag, .None)
+}
+
+/// Converts raw `blood check` stdout/stderr into a slice of `FixPacket`s with toolchain context.
+pub fn packets_from_check_output_with_variant(
+    repo_name: str,
+    stdout: str,
+    stderr: str,
+    toolchain_variant: Option<str>,
+) -> Vec<FixPacket> {
+    let diags = transfusion.fleet_diag.parse_check_output(repo_name, stdout, stderr)
+    let out: Vec<FixPacket> = []
+    for d in diags {
+        out.push(from_diagnostic_with_variant(d, toolchain_variant))
+    }
+    out
+}
+
+/// Converts raw `blood check` stdout/stderr into a slice of `FixPacket`s.
+pub fn packets_from_check_output(repo_name: str, stdout: str, stderr: str) -> Vec<FixPacket> {
+    packets_from_check_output_with_variant(repo_name, stdout, stderr, .None)
+}
+
+/// Parses `blood rewrite` failure streams (decoding stdout JSON independently of stderr)
+/// into one or more actionable `FixPacket`s (never returns empty or empty messages).
+pub fn packets_from_rewrite_streams(
+    repo_name: str,
+    stdout: str,
+    stderr: str,
+    toolchain_variant: Option<str>,
+) -> Vec<FixPacket> {
+    let out: Vec<FixPacket> = []
+    // First scan stdout lines independently for structured JSON payloads.
+    for line in stdout.lines() {
+        let t: view str = line.trim_view()
+        if !t.starts_with("{") { continue }
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(t.to_owned())
+        let Result.Ok(doc) = doc_res else { continue }
+        let root = doc.root()
+        let err_code = if (root.get("error")) is .Some(en) { en.as_str() ?? "rewrite_failed" } else { "rewrite_failed" }
+        let err_msg = if (root.get("message")) is .Some(mn) { mn.as_str() ?? t.to_owned() } else { t.to_owned() }
+        let lower_m = std.text.ascii_lower_str(err_msg)
+        if lower_m.contains("no bundled migrations directory found") {
+            out.push(make_stage_packet(StagePacketSpec {
+                category: "toolchain_config",
+                code: "migrations_missing",
+                file: .None,
+                message: err_msg,
+                rule: "rewrite_migrations_dir",
+                suggestion: "Pass --migrations-dir <PATH> pointing to a directory of to-X.Y.Z.blood migration files (for example <compiler-checkout>/releases/migrations).",
+                verify_cmd: "transfusion plan .",
+            }))
+            return out
+        }
+        let inner = packets_from_check_output_with_variant(repo_name, err_msg, "", toolchain_variant)
+        if inner.len() > 0 {
+            return inner
+        }
+        let d = transfusion.fleet_diag.Diagnostic {
+            repo: repo_name.clone(),
+            code: err_code,
+            file: .None,
+            line: .None,
+            message: if err_msg.trim().is_empty() { "blood rewrite failed" } else { err_msg.clone() },
+            raw: err_msg,
+        }
+        out.push(from_diagnostic_with_variant(d, toolchain_variant))
+        return out
+    }
+    // Fallback: parse diagnostics across stdout and stderr independently.
+    let inner = packets_from_check_output_with_variant(repo_name, stdout, stderr, toolchain_variant)
+    if inner.len() > 0 {
+        return inner
+    }
+    let combined = "${stdout.trim()} ${stderr.trim()}".trim()
+    let eff_msg = if combined.is_empty() { "blood rewrite failed" } else { combined.clone() }
+    let d = transfusion.fleet_diag.Diagnostic {
+        repo: repo_name.clone(),
+        code: if combined.contains("no bundled migrations") { "migrations_missing" } else { "rewrite_failed" },
+        file: .None,
+        line: .None,
+        message: eff_msg,
+        raw: combined,
+    }
+    out.push(from_diagnostic_with_variant(d, toolchain_variant))
+    out
+}
+
+/// Appends one `FixPacket` JSON object into `b` at indentation level `depth`.
+pub fn push_packet_json(mut b: std.bytes.Bytes, depth: u64, p: FixPacket) {
+    transfusion.json_emit.indent(mut b, depth); b.push_str("{\n")
+    transfusion.json_emit.key(mut b, depth + 1, "schema_version"); transfusion.json_emit.val_u64(mut b, p.schema_version); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "packet_id"); transfusion.json_emit.val_str(mut b, p.packet_id); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "category"); transfusion.json_emit.val_str(mut b, p.category); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "code"); transfusion.json_emit.val_str(mut b, p.code); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "file"); transfusion.json_emit.val_opt_str(mut b, p.file); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "line"); transfusion.json_emit.val_opt_u64(mut b, p.line); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "col"); transfusion.json_emit.val_opt_u64(mut b, p.col); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "message"); transfusion.json_emit.val_str(mut b, p.message); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "rule"); transfusion.json_emit.val_str(mut b, p.rule); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "suggestion"); transfusion.json_emit.val_str(mut b, p.suggestion); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "cap_impact"); transfusion.json_emit.val_str(mut b, p.cap_impact); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "verify_cmd"); transfusion.json_emit.val_str(mut b, p.verify_cmd); transfusion.json_emit.end_field(mut b, false)
+    transfusion.json_emit.indent(mut b, depth); b.push_str("}")
+}
+
+/// Encodes a slice of `FixPacket`s as a versioned JSON envelope.
+pub fn packets_to_json(packets: [FixPacket]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "schema_version"); transfusion.json_emit.val_u64(mut b, SCHEMA_VERSION); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "count"); transfusion.json_emit.val_u64(mut b, packets.len()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "packets")
+    if packets.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..packets.len() {
+            push_packet_json(mut b, 2, packets[i])
+            b.push_str(if i + 1 < packets.len() { ",\n" } else { "\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}
+
+/// Writes `packets` JSON atomically to `path`.
+pub fn write_packets_json(path: str, packets: [FixPacket]) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let parent = transfusion.util.path_parent_or_dot(path)
+    let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+    if (mk_res) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to create dir for ${path}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let payload = "${packets_to_json(packets)}\n"
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(path, std.bytes.of_str(payload).view_of(), .Some(420u32))
+    if (wr) is Result.Err(e) {
+        fail transfusion.util.MsgError { msg: "failed to write fix packets ${path}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+}

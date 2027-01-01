@@ -1,0 +1,436 @@
+namespace transfusion.skill_doctest
+
+
+pub struct ExtractedBlock {
+    pub file: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub code: str,
+    pub skip_annotated: bool,
+    pub unterminated: bool,
+}
+
+pub struct DoctestResult {
+    pub file: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub kind: str,
+    pub status: str,
+    pub diagnostic: Option<str>,
+}
+
+pub struct SkillDoctestReport {
+    pub blood: str,
+    pub toolchain: str,
+    pub total_blocks: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped_fragments: u64,
+    pub results: Vec<DoctestResult>,
+}
+
+priv fn trim_start_spaces_tabs(s: str) -> view str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && (s.byte(i) == 32 || s.byte(i) == 9) {
+        i += 1
+    }
+    s[i..n]
+}
+
+priv fn parse_fence_open(line: str) -> Option<(u8, u64, str)> {
+    let trimmed: view str = trim_start_spaces_tabs(line)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first = trimmed.byte(0)
+    if first != 96 && first != 126 {
+        return .None
+    }
+    let count: u64 = 0
+    while count < trimmed.len() && trimmed.byte(count) == first {
+        count += 1
+    }
+    if count < 3 {
+        return .None
+    }
+    let info: view str = trimmed[count..trimmed.len()]
+    .Some((first, count, info.trim_view().to_owned()))
+}
+
+priv fn is_blood_info(info: str) -> bool {
+    let n = info.len()
+    let end = n
+    for i in 0u64..n {
+        let b = info.byte(i)
+        if transfusion.util.is_ascii_ws(b) || b == 44 || b == 123 {
+            end = i
+            break
+        }
+    }
+    let lang: view str = info[0..end]
+    std.text.eq_ignore_ascii_case(lang.to_owned(), "blood")
+}
+
+priv fn is_fence_close(line: str, ch: u8, open_count: u64) -> bool {
+    let trimmed: view str = trim_start_spaces_tabs(line)
+    let count: u64 = 0
+    while count < trimmed.len() && trimmed.byte(count) == ch {
+        count += 1
+    }
+    if count < open_count {
+        return false
+    }
+    let rest: view str = trimmed[count..trimmed.len()]
+    rest.trim_view().is_empty()
+}
+
+priv fn prev_nonempty_has_skip(lines: [str], before: u64) -> bool {
+    let i = before
+    while i > 0 {
+        i -= 1
+        let t: view str = lines[i].trim_view()
+        if !t.is_empty() {
+            let lower = std.text.ascii_lower_str(t.to_owned())
+            return lower.contains("<!-- doctest: skip -->")
+        }
+    }
+    false
+}
+
+/// Extracts all fenced `blood` blocks (supporting both backticks and tildes).
+pub fn extract_blood_blocks(file: str, markdown: str) -> Vec<ExtractedBlock> {
+    let lines = markdown.lines()
+    let n = lines.len()
+    let blocks: Vec<ExtractedBlock> = []
+    let i: u64 = 0
+    while i < n {
+        if (parse_fence_open(lines[i])) is .Some((ch, count, info)) {
+            let is_blood = is_blood_info(info)
+            let skip_annotated = prev_nonempty_has_skip(lines.view_of(), i)
+            let start_line = i + 1
+            let j = i + 1
+            while j < n && !is_fence_close(lines[j], ch, count) {
+                j += 1
+            }
+            let unterminated = j >= n
+            if is_blood {
+                let stop = if j < n { j } else { n }
+                let code_lines: Vec<str> = []
+                for k in (i + 1)..stop {
+                    code_lines.push(lines[k].clone())
+                }
+                let code = std.text.join(code_lines, "\n")
+                let end_line = if unterminated { n } else { j + 1 }
+                blocks.push(ExtractedBlock {
+                    file: file.clone(),
+                    start_line,
+                    end_line,
+                    code,
+                    skip_annotated,
+                    unterminated,
+                })
+            }
+            i = if unterminated { n } else { j + 1 }
+        } else {
+            i += 1
+        }
+    }
+    blocks
+}
+
+/// Removes comments and string literal contents while preserving line breaks and braces outside them.
+priv fn strip_comments_and_strings(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        if b == 47 && i + 1 < n && code.byte(i + 1) == 47 {
+            while i < n && code.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && code.byte(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(code.byte(i) == 42 && code.byte(i + 1) == 47) {
+                if code.byte(i) == 10 { out.push_byte(10) }
+                i += 1
+            }
+            i = if i + 2 <= n { i + 2 } else { n }
+            continue
+        }
+        if b == 34 || b == 39 {
+            let quote = b
+            out.push_byte(32)
+            i += 1
+            while i < n {
+                let c = code.byte(i)
+                if c == 92 {
+                    i = if i + 2 <= n { i + 2 } else { n }
+                    continue
+                }
+                if c == 10 { out.push_byte(10) }
+                if c == quote { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn has_item_decl(lines: [str]) -> bool {
+    let prefixes = [
+        "namespace ", "fn ", "pub fn ", "priv fn ", "struct ", "pub struct ", "priv struct ",
+        "linear struct ", "pub linear struct ", "enum ", "pub enum ", "priv enum ",
+        "service ", "pub service ", "shareable service ", "pub shareable service ",
+        "layer ", "pub layer ", "trait ", "pub trait ", "test ", "const ", "pub const ",
+        "type ", "pub type ", "impl ", "impl<",
+    ]
+    for l in lines {
+        for p in prefixes {
+            if l.starts_with(p) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_bare_top_level_stmt(lines: [str]) -> bool {
+    let allowed = [
+        "@", "namespace ", "fn ", "pub ", "priv ", "struct ", "linear ", "enum ",
+        "service ", "shareable ", "layer ", "trait ", "test ", "const ", "type ",
+        "impl", "}", "use ",
+    ]
+    let depth: i32 = 0
+    for line in lines {
+        if depth == 0 {
+            let ok = for p in allowed {
+                if line.starts_with(p) { break true }
+            } else { false }
+            if !ok { return true }
+        }
+        for i in 0u64..line.len() {
+            let b = line.byte(i)
+            if b == 123 { depth += 1 }
+            else if b == 125 { depth -= 1 }
+        }
+    }
+    false
+}
+
+/// Classifies an extracted markdown Blood block using comment- and string-stripped code.
+pub fn classify_block(block: ExtractedBlock) -> str {
+    if block.skip_annotated {
+        return "fragment"
+    }
+    let cleaned = strip_comments_and_strings(block.code)
+    let raw_lines = cleaned.lines()
+    let lines: Vec<str> = []
+    for l in raw_lines {
+        let t: view str = l.trim_view()
+        if !t.is_empty() { lines.push(t.to_owned()) }
+    }
+    if lines.len() == 0 {
+        return "fragment"
+    }
+    let first = lines[0]
+    if first.starts_with("Package {") || first.starts_with("Workspace {") {
+        return "manifest"
+    }
+    if has_item_decl(lines.view_of()) && !has_bare_top_level_stmt(lines.view_of()) {
+        "checkable"
+    } else {
+        "fragment"
+    }
+}
+
+priv fn run_check_in(
+    blood: str,
+    dir: str,
+    target: Option<str>,
+) -> (bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let db_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-doctest-db")
+    let Result.Ok(db) = db_res else { return (false, .Some("failed to create temp db")) }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+    let args: Vec<str> = ["check", "--db", std.r#test.TempDir.path(db), "--format=json"]
+    if (target) is .Some(t) { args.push(t.clone()) }
+    let res: Result<transfusion.util.RunOutput, str> = try { Result.Ok(transfusion.util.run_blood_timeout(blood, args.view_of(), dir, transfusion.util.secs_to_ns(60))?) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    match res {
+        Result.Err(msg) => (false, .Some("failed to invoke ${blood}: ${msg}"))
+        Result.Ok(out) => {
+            if out.timed_out { return (false, .Some("blood check timed out after 60s")) }
+            if out.stdout_truncated || out.stderr_truncated { return (false, .Some("blood check output truncated")) }
+            if out.exit_code == .Some(0) { return (true, .None) }
+            let diags = transfusion.fleet_diag.parse_check_output("doctest", out.stdout, out.stderr)
+            let msg = if diags.len() > 0 { diags[0].raw.clone() } else { "${out.stdout.trim()}${out.stderr.trim()}" }
+            (false, .Some(msg))
+        }
+    }
+}
+
+priv fn check_single_block(
+    blood: str,
+    toolchain: str,
+    code: str,
+) -> (bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-doctest")
+    let Result.Ok(dir) = dir_res else { return (false, .Some("failed to create temp dir")) }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let root = std.r#test.TempDir.path(dir)
+    let manifest = "Package { name: \"doctest\", toolchain: \"${toolchain}\" }\n"
+    let wr_m: Result<(), str> = try { transfusion.util.write_text_file(std.path.join(root, "package.blood"), manifest)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    if (wr_m) is Result.Err(msg) { return (false, .Some("write package.blood failed: ${msg}")) }
+    let has_ns = for l in code.lines() {
+        let t: view str = l.trim_start_view()
+        if t.starts_with("namespace ") { break true }
+    } else { false }
+    let src = if has_ns { "${code}\n" } else { "namespace doctest\n\n${code}\n" }
+    let wr_s: Result<(), str> = try { transfusion.util.write_text_file(std.path.join(root, "main.blood"), src)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    if (wr_s) is Result.Err(msg) { return (false, .Some("write main.blood failed: ${msg}")) }
+    run_check_in(blood, root, .Some("main.blood"))
+}
+
+priv fn check_manifest_block(
+    blood: str,
+    code: str,
+) -> (bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-doctest-manifest")
+    let Result.Ok(dir) = dir_res else { return (false, .Some("failed to create temp dir")) }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let root = std.r#test.TempDir.path(dir)
+    let cleaned = strip_comments_and_strings(code)
+    let trimmed: view str = cleaned.trim_start_view()
+    let filename = if trimmed.starts_with("Workspace") { "workspace.blood" } else { "package.blood" }
+    let wr: Result<(), str> = try { transfusion.util.write_text_file(std.path.join(root, filename), "${code}\n")?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+    if (wr) is Result.Err(msg) { return (false, .Some("write ${filename} failed: ${msg}")) }
+    if filename == "package.blood" {
+        let wr_stub: Result<(), std.sys.IoError> = try transfusion.util.write_text_file(std.path.join(root, "stub.blood"), "namespace doctest_stub\npub fn ok() -> u64 { 0 }\n")
+        if (wr_stub) is Result.Err(e) { return (false, .Some("write stub.blood failed: ${transfusion.util.fmt_io_err(e)}")) }
+    }
+    run_check_in(blood, root, .None)
+}
+
+/// Runs doctests across all markdown files under the provided paths.
+pub fn run_skill_doctest(
+    blood: str,
+    paths: [str],
+    toolchain: str,
+) -> SkillDoctestReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let md_set: Set<str> = Set.new()
+    for p in paths {
+        if !transfusion.util.path_exists(p) {
+            fail transfusion.util.MsgError { msg: "path does not exist: ${p}" }
+        }
+        let found: Vec<str> = []
+        let wr: Result<(), str> = try { transfusion.util.walk_files(p, mut found)?; Result.Ok(()) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+        if (wr) is Result.Err(msg) {
+            fail transfusion.util.MsgError { msg: "failed to walk ${p}: ${msg}" }
+        }
+        for f in found {
+            if transfusion.util.path_extension(f) == "md" {
+                let _ = md_set.insert(f.clone())
+            }
+        }
+    }
+    let md_files: Vec<str> = []
+    for f in md_set.items_view() { md_files.push(f.clone()) }
+    md_files.sort()
+
+    let results: Vec<DoctestResult> = []
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped_fragments: u64 = 0
+
+    for file in md_files {
+        let text = try { std.sys.Fs.read_text(file)? } catch {
+            std.sys.IoError { kind, path } => fail transfusion.util.MsgError { msg: "failed to read ${file}: ${transfusion.util.fmt_io_err(std.sys.IoError { kind, path })}" }
+            Malformed { at } => fail transfusion.util.MsgError { msg: "failed to read ${file}: invalid UTF-8 at ${at}" }
+        }
+        let blocks = extract_blood_blocks(file, text)
+        for block in blocks {
+            if block.unterminated {
+                failed += 1
+                results.push(DoctestResult {
+                    file: block.file.clone(),
+                    start_line: block.start_line,
+                    end_line: block.end_line,
+                    kind: "syntax",
+                    status: "fail",
+                    diagnostic: .Some("unterminated fenced blood block"),
+                })
+                continue
+            }
+            let kind = classify_block(block)
+            if kind == "fragment" {
+                skipped_fragments += 1
+                let note = if block.skip_annotated { "annotated doctest: skip" } else { "partial snippet or comment-only fragment" }
+                results.push(DoctestResult { file: block.file.clone(), start_line: block.start_line, end_line: block.end_line, kind, status: "skipped_fragment", diagnostic: .Some(note) })
+            } else if kind == "manifest" {
+                let (ok, diag) = check_manifest_block(blood, block.code)
+                if ok { passed += 1 } else { failed += 1 }
+                results.push(DoctestResult { file: block.file.clone(), start_line: block.start_line, end_line: block.end_line, kind, status: if ok { "pass" } else { "fail" }, diagnostic: diag })
+            } else {
+                let (ok, diag) = check_single_block(blood, toolchain, block.code)
+                if ok { passed += 1 } else { failed += 1 }
+                results.push(DoctestResult { file: block.file.clone(), start_line: block.start_line, end_line: block.end_line, kind, status: if ok { "pass" } else { "fail" }, diagnostic: diag })
+            }
+        }
+    }
+
+    SkillDoctestReport {
+        blood: blood.clone(),
+        toolchain: toolchain.clone(),
+        total_blocks: results.len(),
+        passed,
+        failed,
+        skipped_fragments,
+        results,
+    }
+}
+
+/// Formats a concise human-readable summary of a `SkillDoctestReport`.
+pub fn format_human(report: SkillDoctestReport) -> str {
+    let out = "skill-doctest: total=${report.total_blocks} pass=${report.passed} fail=${report.failed} skipped_fragment=${report.skipped_fragments}\n"
+    for r in report.results {
+        if r.status == "fail" {
+            let d = r.diagnostic ?? ""
+            out.push("  FAIL ${r.file}:${r.start_line}..${r.end_line} (${r.kind}): ${d}\n")
+        }
+    }
+    out
+}
+
+/// Encodes a `SkillDoctestReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: SkillDoctestReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "blood"); transfusion.json_emit.val_str(mut b, report.blood); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "toolchain"); transfusion.json_emit.val_str(mut b, report.toolchain); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "total_blocks"); transfusion.json_emit.val_u64(mut b, report.total_blocks); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "passed"); transfusion.json_emit.val_u64(mut b, report.passed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failed"); transfusion.json_emit.val_u64(mut b, report.failed); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "skipped_fragments"); transfusion.json_emit.val_u64(mut b, report.skipped_fragments); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "results")
+    if report.results.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.results.len() {
+            let r = report.results[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "file"); transfusion.json_emit.val_str(mut b, r.file); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "start_line"); transfusion.json_emit.val_u64(mut b, r.start_line); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "end_line"); transfusion.json_emit.val_u64(mut b, r.end_line); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "kind"); transfusion.json_emit.val_str(mut b, r.kind); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "status"); transfusion.json_emit.val_str(mut b, r.status); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "diagnostic"); transfusion.json_emit.val_opt_str(mut b, r.diagnostic); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.results.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

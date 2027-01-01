@@ -1,0 +1,69 @@
+namespace transfusion.canary_probes
+
+/// A single self-contained Blood source canary probe.
+pub struct CanaryProbe {
+    pub id: u8,
+    pub name: str,
+    pub category: str,
+    pub source: str,
+}
+
+/// Returns the 18 Blood source probes verified against Blood 0.0.28.
+pub fn source_probes() -> Vec<CanaryProbe> {
+    let p01 = "namespace canary_p01\npub fn check_core(xs: [u64]) -> Result<u64, str> {\n    let items: Vec<u64> = xs.to_vec()\n    let first: Option<u64> = items.get_cloned(0)\n    let label: str = \"ok\"\n    if first is .Some(v) && label.len() == 2 {\n        .Ok(v + items.len())\n    } else {\n        .Err(\"empty\")\n    }\n}\n"
+
+    let p02 = "namespace canary_p02\n@derive(Copy)\npub struct Pair {\n    pub a: u64,\n    pub b: u64,\n}\npub fn sum_twice(p: Pair) -> u64 {\n    let q = p\n    p.a + q.b\n}\n"
+
+    let p03 = "namespace canary_p03\npub linear struct Token {\n    pub id: u64,\n}\npub fn consume(move t: Token) -> u64 {\n    let Token { id } = move t\n    id\n}\npub fn roundtrip(id: u64) -> u64 {\n    let t = Token { id }\n    consume(move t)\n}\n"
+
+    let p04 = "namespace canary_p04\npub struct BadInput {\n    pub at: u64,\n}\npub fn parse_nonzero(n: u64) -> u64 fails { BadInput } {\n    if n == 0 { fail BadInput { at: 0 } } else { n }\n}\npub fn recover(n: u64) -> u64 {\n    try { parse_nonzero(n)? } catch { BadInput { .. } => 1 }\n}\n"
+
+    let p05 = "namespace canary_p05\npub service Counter default Counter.Fixed {\n    fn next() -> u64;\n}\npub layer Counter.Fixed: Counter {\n    fn next() -> u64 { 42 }\n}\npub fn read_counter() -> u64 needs { Counter } {\n    Counter.next()\n}\npub fn run_fixed() -> u64 {\n    provide { Counter.Fixed } {\n        read_counter()\n    }\n}\n"
+
+    let p06 = "namespace canary_p06\npub fn probe_json() -> str fails { std.json.Bad } {\n    let val = std.json.Value.parse(\"{\\\"ok\\\":true,\\\"n\\\":7}\")?\n    std.json.Value.encode(val)\n}\n"
+
+    let p07 = "namespace canary_p07\npub fn probe_time() -> str fails { std.Malformed } {\n    provide { std.sys.Clock.Fixed } {\n        let now = std.sys.Clock.wall()\n        let text = std.time.format_rfc3339(now)\n        let parsed = std.time.parse_rfc3339(text)?\n        std.time.format_rfc3339(parsed)\n    }\n}\n"
+
+    let p08 = "namespace canary_p08\npub fn probe_fs(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {\n    let payload: Vec<u8> = b\"canary\"\n    std.sys.Fs.write(path, payload)?\n    let data = std.sys.Fs.read_regular_bounded(path, 4096)?\n    data.len()\n}\ntest \"fs_write_read_runtime\" {\n    provide { std.sys.SystemFs, std.sys.SystemEnv } {\n        let td = std.r#test.TempDir.with_prefix(\"canary-fs\")?\n        defer { std.r#test.TempDir.close_quiet(move td) }\n        let file = std.r#test.TempDir.join(td, \"probe.bin\")?\n        let n = probe_fs(file)?\n        assert n == 6\n    }\n}\n"
+
+    let p09 = "namespace canary_p09\npub fn probe_atomic(path: str, payload: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {\n    let af = std.sys.AtomicFile.create(path, 420)?\n    let write_res: Result<(), std.sys.IoError> = try { std.sys.AtomicFile.write_all(af, payload)? }\n    match write_res {\n        .Err(err) => {\n            std.sys.AtomicFile.abort(move af)\n            fail err\n        }\n        .Ok(_) => {\n            let res: Result<(), std.sys.AtomicCommitError> = try {\n                std.sys.AtomicFile.commit_durable_staged(move af, std.os.SyncMode.Ordered)?\n            }\n            match res {\n                .Ok(_) => true\n                .Err(err) => std.sys.AtomicCommitError.is_published(err)\n            }\n        }\n    }\n}\n"
+
+    let p10 = "namespace canary_p10\npub fn probe_lock(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {\n    let lock = std.sys.Fs.lock_path(path, std.sys.Fs.Lock.Kind.Exclusive)?\n    std.sys.Fs.Lock.release(move lock)\n    let opt = std.sys.Fs.try_lock_path(path, std.sys.Fs.Lock.Kind.Exclusive)?\n    match move opt {\n        .Some(l) => {\n            std.sys.Fs.Lock.release(move l)\n            true\n        }\n        .None => false\n    }\n}\n"
+
+    let p11 = "namespace canary_p11\npub fn probe_run() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {\n    let cmd = std.sys.command(\"true\")\n    let out = std.sys.run_bytes(cmd, 4096)?\n    out.stdout.len()\n}\n"
+
+    let p12 = "namespace canary_p12\npub fn probe_stdin() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {\n    let cmd = std.sys.command(\"cat\")\n    let child = std.sys.spawn_stdin(cmd)?\n    let write_res: Result<(), std.sys.IoError> = try { std.sys.PipeChild.write_all(mut child, b\"hi\")? }\n    match write_res {\n        .Err(err) => {\n            std.sys.PipeChild.abort(move child)\n            fail err\n        }\n        .Ok(_) => {\n            let out = std.sys.PipeChild.close(move child)?\n            out.stdout.len()\n        }\n    }\n}\n"
+
+    let p13 = "namespace canary_p13\npub fn probe_env() -> u64 needs { std.sys.Env } {\n    let vars = std.sys.Env.vars_bytes()\n    vars.len()\n}\n"
+
+    let p14 = "namespace canary_p14\npub fn probe_secure_map() -> u64 needs { std.sys.Random } fails { std.sys.IoError, std.os.Errno } {\n    let _seed = std.sys.Random.bytes(8)?\n    let m: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?\n    m.len()\n}\ntest \"random_live_wiring\" {\n    provide { std.sys.Random.Live } {\n        let _ = try { probe_secure_map()? } catch {\n            std.sys.IoError { .. } => 0\n            std.os.Errno { .. } => 0\n        }\n    }\n}\n"
+
+    let p15 = "namespace canary_p15\npub fn probe_tempdir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {\n    let td = std.r#test.TempDir.with_prefix(\"canary\")?\n    defer { std.r#test.TempDir.close_quiet(move td) }\n    std.r#test.TempDir.path(td).clone()\n}\ntest \"tempdir_defer_runtime\" {\n    provide { std.sys.SystemFs, std.sys.SystemEnv } {\n        let p = probe_tempdir()?\n        assert p.len() > 0\n    }\n}\n"
+
+    let p16 = "namespace canary_p16\npub fn probe_resolve_remove(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {\n    let resolved = std.sys.Fs.resolve(path)?\n    std.sys.Fs.remove_tree(resolved)?\n    resolved\n}\n"
+
+    let p17 = "namespace canary_p17\npub fn probe_text(n: u64) -> str {\n    let shown = std.text.show(n)\n    \"value=$${shown}\"\n}\n"
+
+    let p18 = "namespace canary_p18\npub fn probe_sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {\n    let p = std.path.OsPath.from_str(dir)\n    std.sys.Fs.sync_dir_os(p)?\n}\n"
+
+    [
+        CanaryProbe { id: 1, name: "core_primitives_and_slices", category: "language", source: p01 },
+        CanaryProbe { id: 2, name: "derive_copy_small_struct", category: "language", source: p02 },
+        CanaryProbe { id: 3, name: "linear_affine_move_semantics", category: "ownership", source: p03 },
+        CanaryProbe { id: 4, name: "effects_fails_try_catch", category: "effects", source: p04 },
+        CanaryProbe { id: 5, name: "service_layer_provide_needs", category: "effects", source: p05 },
+        CanaryProbe { id: 6, name: "std_json_parse_stringify", category: "std", source: p06 },
+        CanaryProbe { id: 7, name: "std_time_clock_rfc3339", category: "std", source: p07 },
+        CanaryProbe { id: 8, name: "std_fs_read_write_bounded", category: "std.sys", source: p08 },
+        CanaryProbe { id: 9, name: "std_atomic_file_commit_durable", category: "std.sys", source: p09 },
+        CanaryProbe { id: 10, name: "std_fs_lock_exclusive", category: "std.sys", source: p10 },
+        CanaryProbe { id: 11, name: "std_process_run_bytes", category: "std.sys", source: p11 },
+        CanaryProbe { id: 12, name: "std_process_spawn_stdin", category: "std.sys", source: p12 },
+        CanaryProbe { id: 13, name: "std_env_vars_bytes", category: "std.sys", source: p13 },
+        CanaryProbe { id: 14, name: "std_secure_map_random", category: "std", source: p14 },
+        CanaryProbe { id: 15, name: "std_test_tempdir_defer", category: "std.test", source: p15 },
+        CanaryProbe { id: 16, name: "std_fs_resolve_and_remove_tree", category: "std.sys", source: p16 },
+        CanaryProbe { id: 17, name: "std_utf8_and_text_show", category: "std.text", source: p17 },
+        CanaryProbe { id: 18, name: "std_os_path_sync_dir", category: "std.path", source: p18 },
+    ]
+}

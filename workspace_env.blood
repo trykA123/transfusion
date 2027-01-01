@@ -1,0 +1,1861 @@
+namespace transfusion.workspace_env
+
+/// One local Git dependency discovered across workspace manifests or `package.lock`.
+pub struct LocalGitDep {
+    pub name: str,
+    pub url: str,
+    pub repo_path: str,
+    pub sub_path: Option<str>,
+    pub rev: Option<str>,
+    pub manifest: str,
+    pub transitive: bool,
+    pub via: Option<str>,
+    pub head_rev: Option<str>,
+    pub stale: bool,
+}
+
+/// Detected compiler variant, stdlib store pairing, and migration rules discovery metadata.
+pub struct ToolchainInfo {
+    pub requested: str,
+    pub resolved: str,
+    pub kind: str,
+    pub variant: str,
+    pub underlying: Option<str>,
+    pub std_store: Option<str>,
+    pub std_store_source: str,
+    pub migrations_dir: Option<str>,
+    pub migrations_mode: str,
+    pub version: Option<str>,
+    pub wrapper_error: Option<str> = .None,
+}
+
+/// Pre-flight inventory of workspace members, local Git deps, pin staleness, and toolchain.
+pub struct WorkspaceInventory {
+    pub manifest_kind: str,
+    pub member_count: u64,
+    pub local_git_deps: Vec<LocalGitDep>,
+    pub local_git_count: u64,
+    pub stale_pin_count: u64,
+    pub has_local_git: bool,
+    pub allow_local_git: bool,
+    pub toolchain: ToolchainInfo,
+}
+
+/// Parsed `LockedDep` entry extracted from `package.lock`.
+pub struct LockedDepInfo {
+    pub name: str,
+    pub url: str,
+    pub path: Option<str>,
+    pub commit: Option<str>,
+    pub rev: Option<str> = .None,
+    pub ref_name: Option<str> = .None,
+    pub is_blood_source: bool = false,
+    pub deps: Vec<str>,
+}
+
+/// Classification of a Git dependency URL before any filesystem probing.
+pub enum LocalUrlClass {
+    Remote,
+    LocalValid { repo_path: str },
+    LocalMalformed { reason: str },
+}
+
+/// Result of probing a local Git repository's `HEAD^{commit}`.
+pub enum GitHeadProbe {
+    Ok { sha: str },
+    NotARepo { reason: str },
+    ProbeFailed { reason: str },
+}
+
+/// Complete preflight inventory result including validation/probe diagnostics.
+pub struct WorkspaceInventoryOutcome {
+    pub inventory: WorkspaceInventory,
+    pub url_to_head: Map<str, str>,
+    pub malformed_local_issues: Vec<(str, str)>,
+    pub probe_issues: Vec<(str, str)>,
+    pub lockfile_error: Option<str>,
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// Validates a relative Git `path:` sub-path strictly (no leading `/`, no `..`, no `\`, no NUL).
+pub fn validate_git_subpath(sp: str) -> Result<(), str> {
+    if sp.is_empty() || sp.starts_with("/") || sp.ends_with("/") || sp.contains("\\") || has_nul_byte(sp) {
+        return Result.Err("unsafe git sub-path: ${sp}")
+    }
+    for seg in sp.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Result.Err("unsafe segment in git sub-path: ${sp}")
+        }
+    }
+    Result.Ok(())
+}
+
+/// Returns true if `trimmed` is a remote Git URL (`https://`, `http://`, `ssh://`, `git://`, or SCP `host:path`).
+priv fn is_remote_git_url(trimmed: str) -> bool {
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+    {
+        return true
+    }
+    // SCP-like syntax `user@host:org/repo.git` (colon before any slash, not `file:` and not local path).
+    if !lower.starts_with("file:")
+        && !trimmed.starts_with("/")
+        && !trimmed.starts_with("./")
+        && !trimmed.starts_with("../")
+        && !trimmed.starts_with("~")
+    {
+        if (transfusion.util.find_opt(trimmed, ":")) is .Some(colon) {
+            if colon > 0 {
+                let slash = transfusion.util.find_opt(trimmed, "/")
+                let colon_before_slash = match slash {
+                    .Some(sl) => colon < sl
+                    .None => true
+                }
+                if colon_before_slash && !trimmed.contains("://") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Classifies a Git dependency URL + optional sub-path BEFORE any filesystem probing.
+/// Recognizes remote URLs, `file:///...` / `file://localhost/...` URLs, and absolute local paths `"/..."`.
+/// Rejects malformed local URLs (relative paths, non-local `file://host/...`, `..` traversal, bad subpaths).
+pub fn classify_git_url(url: str, sub_path: Option<str>) -> LocalUrlClass {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .LocalMalformed { reason: "empty git url" }
+    }
+    if has_nul_byte(trimmed) {
+        return .LocalMalformed { reason: "NUL byte in git url" }
+    }
+    if is_remote_git_url(trimmed) {
+        return .Remote
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let raw = if lower.starts_with("file:") {
+        if trimmed.starts_with("file://localhost/") {
+            let v: view str = trimmed[16..trimmed.len()]
+            v.to_owned()
+        } else if trimmed.starts_with("file:///") {
+            let v: view str = trimmed[7..trimmed.len()]
+            v.to_owned()
+        } else {
+            return .LocalMalformed { reason: "malformed file:// local git url (expected file:/// or file://localhost/): ${trimmed}" }
+        }
+    } else if trimmed.starts_with("/") {
+        trimmed.clone()
+    } else if trimmed.contains("://") {
+        return .LocalMalformed { reason: "unsupported non-local git url scheme: ${trimmed}" }
+    } else {
+        return .LocalMalformed { reason: "local git url must be an absolute path or file:/// URL: ${trimmed}" }
+    }
+
+    if raw.is_empty() || !raw.starts_with("/") || raw.contains("\\") || raw.contains("?") || raw.contains("#") {
+        return .LocalMalformed { reason: "malformed local git path: ${trimmed}" }
+    }
+    for seg in raw.split("/") {
+        if seg == ".." || seg == "." {
+            return .LocalMalformed { reason: "refusing '.' or '..' segment in local git path: ${trimmed}" }
+        }
+    }
+    if (sub_path) is .Some(sp) {
+        if (validate_git_subpath(sp)) is Result.Err(reason) {
+            return .LocalMalformed { reason }
+        }
+    }
+    let norm = std.path.normalize(raw)
+    if norm.is_empty() || !norm.starts_with("/") {
+        return .LocalMalformed { reason: "invalid normalized local git path: ${trimmed}" }
+    }
+    .LocalValid { repo_path: norm }
+}
+
+/// Extracts a safe absolute local filesystem path from a `file://` URL or absolute local path.
+pub fn parse_file_url_path(url: str) -> Option<str> {
+    match classify_git_url(url, .None) {
+        .LocalValid { repo_path } => .Some(repo_path)
+        _ => .None
+    }
+}
+
+/// Validates that no component along `abs_path` is a symlink (`lstat`) and the leaf is an existing directory.
+pub fn validate_local_dir_no_symlinks(abs_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !abs_path.starts_with("/") || has_nul_byte(abs_path) {
+        return Result.Err("local git path must be absolute: ${abs_path}")
+    }
+    let parts = abs_path.split("/")
+    let cur = "/"
+    for seg in parts {
+        if seg.is_empty() { continue }
+        if seg == "." || seg == ".." {
+            return Result.Err("unsafe path segment in local git path: ${abs_path}")
+        }
+        cur = if cur == "/" { "/${seg}" } else { "${cur}/${seg}" }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cur)
+        match st_res {
+            Result.Ok(st) => {
+                if st.kind == .Symlink {
+                    return Result.Err("refusing symlink component in local git path: ${cur}")
+                }
+            }
+            Result.Err(e) => {
+                return Result.Err("local git path unavailable (${cur}): ${transfusion.util.fmt_io_err(e)}")
+            }
+        }
+    }
+    let leaf_st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cur)
+    match leaf_st {
+        Result.Ok(st) => {
+            if st.kind != .Dir {
+                return Result.Err("local git path is not a directory: ${cur}")
+            }
+        }
+        Result.Err(e) => return Result.Err("failed to stat local git path ${cur}: ${transfusion.util.fmt_io_err(e)}")
+    }
+    let canon = try { std.sys.Fs.resolve(cur)? } catch {
+        e => return Result.Err("failed to canonicalize local git path ${cur}: ${transfusion.util.fmt_io_err(e)}")
+    }
+    Result.Ok(canon)
+}
+
+/// Validates an optional `sub_path` beneath a canonical local git repo root (no symlinks, confined).
+priv fn validate_local_subpath_confined(repo_canon: str, sub_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    validate_git_subpath(sub_path)?
+    let cur = repo_canon.clone()
+    let flavor = std.path.host_flavor()
+    for seg in sub_path.split("/") {
+        cur = std.path.join(cur, seg)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cur)
+        match st_res {
+            Result.Ok(st) => {
+                if st.kind == .Symlink {
+                    return Result.Err("refusing symlink component in git sub-path: ${sub_path}")
+                }
+                let canon = try { std.sys.Fs.resolve(cur)? } catch {
+                    e => return Result.Err("failed to resolve git sub-path ${sub_path}: ${transfusion.util.fmt_io_err(e)}")
+                }
+                if !std.path.is_under_in(flavor, canon, repo_canon) {
+                    return Result.Err("git sub-path escapes repository root: ${sub_path}")
+                }
+            }
+            Result.Err(e) => {
+                if e.kind != .NotFound {
+                    return Result.Err("failed to stat git sub-path ${sub_path}: ${transfusion.util.fmt_io_err(e)}")
+                }
+                // Sub-path may exist at HEAD or in a bare repository; stop walking disk when absent.
+                return Result.Ok(())
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+/// Resolves the current `HEAD^{commit}` 40-hex SHA of a local Git repository with full root verification:
+/// - Rejects symlink components along `repo_path`.
+/// - Scrubs inherited `GIT_*` override env vars before spawning `git`.
+/// - Verifies `repo_path` itself is a Git worktree root (`--show-toplevel == repo_canon`) or bare repo
+///   (`--is-bare-repository == true` and `--absolute-git-dir == repo_canon`), NEVER accepting an enclosing repo.
+/// - Distinguishes non-repo paths from git probe failures.
+pub fn resolve_git_head_checked(repo_path: str) -> GitHeadProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let repo_canon = match validate_local_dir_no_symlinks(repo_path) {
+        Result.Ok(c) => c
+        Result.Err(reason) => return .NotARepo { reason }
+    }
+    let bare_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_git_scrubbed(
+        ["-C", repo_canon.clone(), "rev-parse", "--is-bare-repository"],
+        "",
+        10_000_000_000,
+        4096,
+    )
+    let bare_out = match bare_res {
+        Result.Ok(o) => o
+        Result.Err(e) => return .ProbeFailed { reason: "failed to spawn git for ${repo_canon}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if bare_out.timed_out || bare_out.stdout_truncated || bare_out.stderr_truncated {
+        return .ProbeFailed { reason: "git --is-bare-repository timed out or truncated for ${repo_canon}" }
+    }
+    if bare_out.exit_code != .Some(0) {
+        let err_l = std.text.ascii_lower_str(bare_out.stderr)
+        if err_l.contains("not a git repository") {
+            return .NotARepo { reason: "path is not a git repository: ${repo_canon}" }
+        }
+        return .ProbeFailed { reason: "git rev-parse failed for ${repo_canon}: ${bare_out.stderr.trim()}" }
+    }
+    let bare_s = bare_out.stdout.trim()
+    let is_bare = if bare_s == "true" {
+        true
+    } else if bare_s == "false" {
+        false
+    } else {
+        return .ProbeFailed { reason: "git --is-bare-repository returned unexpected output for ${repo_canon}: ${bare_s}" }
+    }
+    if is_bare {
+        let gd_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_git_scrubbed(
+            ["-C", repo_canon.clone(), "rev-parse", "--absolute-git-dir"],
+            "",
+            10_000_000_000,
+            4096,
+        )
+        let gd_out = match gd_res {
+            Result.Ok(o) => o
+            Result.Err(e) => return .ProbeFailed { reason: "git --absolute-git-dir spawn failed: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if gd_out.timed_out || gd_out.stdout_truncated || gd_out.stderr_truncated || gd_out.exit_code != .Some(0) {
+            return .ProbeFailed { reason: "git --absolute-git-dir failed or truncated for ${repo_canon}" }
+        }
+        let gd_canon = transfusion.util.canonicalize_or(gd_out.stdout.trim())
+        if gd_canon != repo_canon {
+            return .NotARepo { reason: "path is inside a bare git repository rather than its root: ${repo_canon}" }
+        }
+    } else {
+        let top_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_git_scrubbed(
+            ["-C", repo_canon.clone(), "rev-parse", "--show-toplevel"],
+            "",
+            10_000_000_000,
+            4096,
+        )
+        let top_out = match top_res {
+            Result.Ok(o) => o
+            Result.Err(e) => return .ProbeFailed { reason: "git --show-toplevel spawn failed: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if top_out.timed_out || top_out.stdout_truncated || top_out.stderr_truncated {
+            return .ProbeFailed { reason: "git --show-toplevel timed out or truncated for ${repo_canon}" }
+        }
+        if top_out.exit_code != .Some(0) {
+            let err_l = std.text.ascii_lower_str(top_out.stderr)
+            if err_l.contains("not a git repository") || err_l.contains("must be run in a work tree") {
+                return .NotARepo { reason: "path is not a git worktree root: ${repo_canon}" }
+            }
+            return .ProbeFailed { reason: "git --show-toplevel failed for ${repo_canon}: ${top_out.stderr.trim()}" }
+        }
+        let top_canon = transfusion.util.canonicalize_or(top_out.stdout.trim())
+        if top_canon != repo_canon {
+            return .NotARepo { reason: "path is a subdirectory of enclosing git repository ${top_canon}, not a repo root: ${repo_canon}" }
+        }
+    }
+
+    let head_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_git_scrubbed(
+        ["-C", repo_canon.clone(), "rev-parse", "--verify", "HEAD^{commit}"],
+        "",
+        10_000_000_000,
+        4096,
+    )
+    let head_out = match head_res {
+        Result.Ok(o) => o
+        Result.Err(e) => return .ProbeFailed { reason: "git HEAD probe spawn failed: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if head_out.timed_out || head_out.stdout_truncated || head_out.stderr_truncated {
+        return .ProbeFailed { reason: "git HEAD probe timed out or truncated for ${repo_canon}" }
+    }
+    if head_out.exit_code != .Some(0) {
+        return .ProbeFailed { reason: "git HEAD^{commit} could not be resolved in ${repo_canon}: ${head_out.stderr.trim()}" }
+    }
+    let sha = std.text.ascii_lower_str(head_out.stdout.trim())
+    if !transfusion.manifest_ast.is_hex40(sha) {
+        return .ProbeFailed { reason: "git HEAD^{commit} returned non-40-hex commit in ${repo_canon}: ${sha}" }
+    }
+    .Ok { sha }
+}
+
+@derive(Copy)
+enum LockTokKind {
+    Ident,
+    Str,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Dot,
+    Other,
+}
+
+struct LockTok {
+    kind: LockTokKind,
+    text: str,
+}
+
+priv fn lex_lock_quoted_str(src: str, start: u64) -> Result<(str, u64), str> {
+    let n = src.len()
+    let i = start + 1
+    let val = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 92 {
+            if i + 1 >= n { return Result.Err("unterminated escape in string at byte ${i}") }
+            let esc = src.byte(i + 1)
+            if esc == 110 { val.push_byte(10) }
+            else if esc == 114 { val.push_byte(13) }
+            else if esc == 116 { val.push_byte(9) }
+            else if esc == 92 { val.push_byte(92) }
+            else if esc == 34 { val.push_byte(34) }
+            else { val.push_byte(92); val.push_byte(esc) }
+            i += 2
+        } else if b == 34 {
+            return Result.Ok((std.bytes.Bytes.into_str_lossy(move val), i + 1))
+        } else {
+            val.push_byte(b)
+            i += 1
+        }
+    }
+    Result.Err("unterminated string literal at byte ${start}")
+}
+
+priv fn lex_lock_multiline_str(src: str, start: u64) -> Result<(str, u64), str> {
+    let n = src.len()
+    let i = start + 3
+    let inner_lo = i
+    while i + 2 < n {
+        let b = src.byte(i)
+        if b == 92 && i + 1 < n { i += 2; continue }
+        if b == 34 && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+            let v: view str = src[inner_lo..i]
+            return Result.Ok((v.to_owned(), i + 3))
+        }
+        i += 1
+    }
+    Result.Err("unterminated multiline string at byte ${start}")
+}
+
+priv fn lex_lock_raw_str(src: str, start: u64) -> Result<Option<(str, u64)>, str> {
+    let n = src.len()
+    let j = start + 1
+    let hashes: u64 = 0
+    while j < n && src.byte(j) == 35 {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || src.byte(j) != 34 { return Result.Ok(.None) }
+    let inner_lo = j + 1
+    let i = inner_lo
+    while i < n {
+        if src.byte(i) == 34 {
+            if i + 1 + hashes > n {
+                return Result.Err("unterminated raw string at byte ${start}")
+            }
+            let ok = for h in 0u64..hashes {
+                if src.byte(i + 1 + h) != 35 { break false }
+            } else {
+                true
+            }
+            if ok {
+                let v: view str = src[inner_lo..i]
+                return Result.Ok(.Some((v.to_owned(), i + 1 + hashes)))
+            }
+        }
+        i += 1
+    }
+    Result.Err("unterminated raw string at byte ${start}")
+}
+
+/// Lexes a Blood data-expression `package.lock` or `Migration` file strictly.
+priv fn lex_blood_data(src: str) -> Result<Vec<LockTok>, str> {
+    let n = src.len()
+    let i: u64 = 0
+    let out: Vec<LockTok> = []
+    while i < n {
+        let b = src.byte(i)
+        if transfusion.util.is_ascii_ws(b) { i += 1; continue }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            i += 2
+            while i < n && src.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            return Result.Err("block comments are not permitted in Blood data files (byte ${i})")
+        }
+        if b == 34 {
+            if i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34 {
+                let (val, end) = lex_lock_multiline_str(src, i)?
+                out.push(LockTok { kind: .Str, text: val })
+                i = end
+                continue
+            }
+            let (val, end) = lex_lock_quoted_str(src, i)?
+            out.push(LockTok { kind: .Str, text: val })
+            i = end
+            continue
+        }
+        if b == 114 {
+            if (lex_lock_raw_str(src, i)?) is .Some((val, end)) {
+                out.push(LockTok { kind: .Str, text: val })
+                i = end
+                continue
+            }
+        }
+        if b == 123 { out.push(LockTok { kind: .LBrace, text: "{" }); i += 1; continue }
+        if b == 125 { out.push(LockTok { kind: .RBrace, text: "}" }); i += 1; continue }
+        if b == 91 { out.push(LockTok { kind: .LBracket, text: "[" }); i += 1; continue }
+        if b == 93 { out.push(LockTok { kind: .RBracket, text: "]" }); i += 1; continue }
+        if b == 58 { out.push(LockTok { kind: .Colon, text: ":" }); i += 1; continue }
+        if b == 44 { out.push(LockTok { kind: .Comma, text: "," }); i += 1; continue }
+        if b == 46 { out.push(LockTok { kind: .Dot, text: "." }); i += 1; continue }
+        if transfusion.util.is_ascii_alpha(b) || b == 95 {
+            let lo = i
+            i += 1
+            while i < n && transfusion.util.is_ident_byte(src.byte(i)) { i += 1 }
+            let v: view str = src[lo..i]
+            out.push(LockTok { kind: .Ident, text: v.to_owned() })
+            continue
+        }
+        let lo = i
+        i += 1
+        while i < n {
+            let c = src.byte(i)
+            if transfusion.util.is_ascii_ws(c) || c == 123 || c == 125 || c == 91 || c == 93 || c == 58 || c == 44 || c == 46 || c == 34 || c == 47 {
+                break
+            }
+            i += 1
+        }
+        let v: view str = src[lo..i]
+        out.push(LockTok { kind: .Other, text: v.to_owned() })
+    }
+    Result.Ok(out)
+}
+
+priv fn lock_find_matching(toks: [LockTok], open_idx: u64, is_brace: bool) -> Result<u64, str> {
+    let depth: u64 = 1
+    let i = open_idx + 1
+    while i < toks.len() {
+        let k = toks[i].kind
+        if is_brace {
+            match k {
+                .LBrace => depth += 1
+                .RBrace => {
+                    depth -= 1
+                    if depth == 0 { return Result.Ok(i) }
+                }
+                _ => {}
+            }
+        } else {
+            match k {
+                .LBracket => depth += 1
+                .RBracket => {
+                    depth -= 1
+                    if depth == 0 { return Result.Ok(i) }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    Result.Err("unbalanced delimiter in Blood data file")
+}
+
+priv fn lock_skip_value(toks: [LockTok], pos: u64, limit: u64) -> Result<u64, str> {
+    let i = pos
+    if i >= limit { return Result.Err("missing value in Blood data file") }
+    match toks[i].kind {
+        .Comma | .RBrace | .RBracket => return Result.Err("missing value before delimiter in Blood data file")
+        .Ident => {
+            if i + 1 < limit && (toks[i + 1].kind) is .Colon {
+                return Result.Err("missing value before field '${toks[i].text}:' in Blood data file")
+            }
+        }
+        _ => {}
+    }
+    while i < limit {
+        match toks[i].kind {
+            .Comma => return Result.Ok(i)
+            .RBrace => return Result.Ok(i)
+            .RBracket => return Result.Ok(i)
+            .LBrace => {
+                let end = lock_find_matching(toks, i, true)?
+                i = end + 1
+            }
+            .LBracket => {
+                let end = lock_find_matching(toks, i, false)?
+                i = end + 1
+            }
+            .Ident => {
+                if i + 1 < limit && (toks[i + 1].kind) is .Colon {
+                    if i != pos { return Result.Ok(i) }
+                }
+                i += 1
+            }
+            _ => i += 1
+        }
+    }
+    Result.Ok(i)
+}
+
+priv fn is_strict_uint_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !transfusion.util.is_ascii_digit(s.byte(i)) { return false }
+    }
+    try { let _ = std.num.parse_u64(s)?; true } catch { Malformed { .. } => false, std.Overflow { .. } => false }
+}
+
+priv fn is_valid_blood_cap_variant(name: str) -> bool {
+    match name {
+        "Fs" | "Net" | "Process" | "Env" | "Stdio" | "Tty" => true
+        "Clock" | "Random" | "Db" | "Scheduler" => true
+        _ => false
+    }
+}
+
+priv fn lock_validate_cap_array(toks: [LockTok], open_bracket: u64, ctx: str) -> Result<u64, str> {
+    if !((toks[open_bracket].kind) is .LBracket) {
+        return Result.Err("${ctx} must be an array")
+    }
+    let c_close = lock_find_matching(toks, open_bracket, false)?
+    let p = open_bracket + 1
+    while p < c_close {
+        if (toks[p].kind) is .Comma { p += 1; continue }
+        if (toks[p].kind) is .Dot && p + 1 < c_close && (toks[p + 1].kind) is .Ident && is_valid_blood_cap_variant(toks[p + 1].text) {
+            p += 2
+            continue
+        }
+        return Result.Err("unexpected token in ${ctx} list (expected known Blood .Cap variant)")
+    }
+    Result.Ok(c_close + 1)
+}
+
+priv fn lock_validate_str_array(toks: [LockTok], open_bracket: u64, ctx: str) -> Result<u64, str> {
+    if !((toks[open_bracket].kind) is .LBracket) {
+        return Result.Err("${ctx} must be an array of strings")
+    }
+    let s_close = lock_find_matching(toks, open_bracket, false)?
+    let p = open_bracket + 1
+    while p < s_close {
+        if (toks[p].kind) is .Comma { p += 1; continue }
+        if (toks[p].kind) is .Str {
+            p += 1
+            continue
+        }
+        return Result.Err("unexpected token in ${ctx} list (expected string)")
+    }
+    Result.Ok(s_close + 1)
+}
+
+priv fn validate_lock_grant_entry(toks: [LockTok], open_brace: u64) -> Result<u64, str> {
+    let g_close = lock_find_matching(toks, open_brace, true)?
+    let gp = open_brace + 1
+    while gp < g_close {
+        if (toks[gp].kind) is .Comma { gp += 1; continue }
+        if !((toks[gp].kind) is .Ident && gp + 1 < g_close && (toks[gp + 1].kind) is .Colon) {
+            return Result.Err("malformed field in package.lock grant entry")
+        }
+        let gk = toks[gp].text
+        let gv = gp + 2
+        if gv >= g_close {
+            return Result.Err("missing value for '${gk}' in package.lock grant entry")
+        }
+        if gk == "via" || gk == "allow_callbacks" {
+            gp = lock_validate_str_array(toks, gv, "Grant.${gk}")?
+            continue
+        }
+        if gk == "caps" {
+            gp = lock_validate_cap_array(toks, gv, "Grant.caps")?
+            continue
+        }
+        if gk == "allow_ffi" {
+            if !((toks[gv].kind) is .Ident && (toks[gv].text == "true" || toks[gv].text == "false")) {
+                return Result.Err("Grant.allow_ffi must be a bool")
+            }
+            gp = gv + 1
+            continue
+        }
+        if gk == "name" || gk == "url" || gk == "git" || gk == "repo" || gk == "path" || gk == "commit" || gk == "rev" || gk == "hash" || gk == "ref" {
+            if !((toks[gv].kind) is .Str) {
+                return Result.Err("Grant.${gk} must be a string")
+            }
+            gp = gv + 1
+            continue
+        }
+        if gk == "source" || gk == "origin" {
+            if (toks[gv].kind) is .Str {
+                if toks[gv].text.is_empty() {
+                    return Result.Err("Grant.${gk} string must not be empty")
+                }
+                gp = gv + 1
+                continue
+            }
+            let si = gv
+            let qual = ""
+            if (toks[si].kind) is .Dot {
+                si += 1
+            } else if (toks[si].kind) is .Ident && (toks[si].text == "DepSource" || toks[si].text == "GrantSource")
+                && si + 2 < g_close && (toks[si + 1].kind) is .Dot && (toks[si + 2].kind) is .Ident
+            {
+                qual = toks[si].text.clone()
+                si += 2
+            } else {
+                return Result.Err("Grant.${gk} must be a valid .Blood/.Git/GrantSource/DepSource expression")
+            }
+            if si >= g_close || !((toks[si].kind) is .Ident) {
+                return Result.Err("Grant.${gk} missing variant name")
+            }
+            let vname = toks[si].text
+            if vname == "Blood" {
+                gp = si + 1
+                continue
+            }
+            if vname == "Git" && si + 1 < g_close && (toks[si + 1].kind) is .LBrace {
+                let s_close = lock_find_matching(toks, si + 1, true)?
+                let sp = si + 2
+                let has_url = false
+                while sp < s_close {
+                    if (toks[sp].kind) is .Comma { sp += 1; continue }
+                    if !((toks[sp].kind) is .Ident && sp + 2 < s_close && (toks[sp + 1].kind) is .Colon) {
+                        return Result.Err("malformed field in Grant.${gk} Git block")
+                    }
+                    let sk = toks[sp].text
+                    let sv = sp + 2
+                    if sk == "url" || sk == "git" || sk == "repo" || sk == "path" || sk == "commit" || sk == "rev" || sk == "hash" || sk == "tag" {
+                        if !((toks[sv].kind) is .Str) {
+                            return Result.Err("Grant.${gk}.${sk} must be a string")
+                        }
+                        if sk == "url" && !toks[sv].text.is_empty() {
+                            has_url = true
+                        }
+                        sp = sv + 1
+                        continue
+                    }
+                    sp = lock_skip_value(toks, sv, s_close)?
+                }
+                if !has_url {
+                    return Result.Err("Grant.${gk}.Git requires non-empty url string")
+                }
+                gp = s_close + 1
+                continue
+            }
+            if vname == "Path" && qual != "GrantSource" && si + 1 < g_close && (toks[si + 1].kind) is .LBrace {
+                let s_close = lock_find_matching(toks, si + 1, true)?
+                let sp = si + 2
+                let has_path = false
+                while sp < s_close {
+                    if (toks[sp].kind) is .Comma { sp += 1; continue }
+                    if !((toks[sp].kind) is .Ident && sp + 2 < s_close && (toks[sp + 1].kind) is .Colon) {
+                        return Result.Err("malformed field in Grant.${gk} Path block")
+                    }
+                    let sk = toks[sp].text
+                    let sv = sp + 2
+                    if sk == "path" {
+                        if !((toks[sv].kind) is .Str) || toks[sv].text.is_empty() {
+                            return Result.Err("Grant.${gk}.path must be a non-empty string")
+                        }
+                        has_path = true
+                        sp = sv + 1
+                        continue
+                    }
+                    sp = lock_skip_value(toks, sv, s_close)?
+                }
+                if !has_path {
+                    return Result.Err("Grant.${gk}.Path requires non-empty path string")
+                }
+                gp = s_close + 1
+                continue
+            }
+            return Result.Err("Grant.${gk} has invalid variant '${vname}'")
+        }
+        gp = lock_skip_value(toks, gv, g_close)?
+    }
+    Result.Ok(g_close + 1)
+}
+
+priv fn parse_locked_dep(toks: [LockTok], open_idx: u64) -> Result<(LockedDepInfo, u64), str> {
+    let close_idx = lock_find_matching(toks, open_idx, true)?
+    let name = ""
+    let url = ""
+    let path: Option<str> = .None
+    let commit: Option<str> = .None
+    let rev: Option<str> = .None
+    let ref_name: Option<str> = .None
+    let is_blood_source = false
+    let deps: Vec<str> = []
+    let i = open_idx + 1
+    while i < close_idx {
+        if (toks[i].kind) is .Comma { i += 1; continue }
+        if !((toks[i].kind) is .Ident && i + 1 < close_idx && (toks[i + 1].kind) is .Colon) {
+            return Result.Err("malformed field in LockedDep record")
+        }
+        let key = toks[i].text
+        let vi = i + 2
+        if vi >= close_idx {
+            return Result.Err("missing value for field '${key}' in LockedDep")
+        }
+        if key == "name" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.name must be a string")
+            }
+            name = toks[vi].text.clone()
+            i = vi + 1
+            continue
+        }
+        if key == "url" || key == "git" || key == "repo" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.${key} must be a string")
+            }
+            url = toks[vi].text.clone()
+            i = vi + 1
+            continue
+        }
+        if key == "path" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.path must be a string")
+            }
+            path = .Some(toks[vi].text.clone())
+            i = vi + 1
+            continue
+        }
+        if key == "commit" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.commit must be a string")
+            }
+            commit = .Some(toks[vi].text.clone())
+            i = vi + 1
+            continue
+        }
+        if key == "rev" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.rev must be a string")
+            }
+            rev = .Some(toks[vi].text.clone())
+            i = vi + 1
+            continue
+        }
+        if key == "ref" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.ref must be a string")
+            }
+            ref_name = .Some(toks[vi].text.clone())
+            i = vi + 1
+            continue
+        }
+        if key == "hash" || key == "version" {
+            if !((toks[vi].kind) is .Str) {
+                return Result.Err("LockedDep.${key} must be a string")
+            }
+            i = vi + 1
+            continue
+        }
+        if key == "test_only" || key == "allow_ffi" {
+            if !((toks[vi].kind) is .Ident && (toks[vi].text == "true" || toks[vi].text == "false")) {
+                return Result.Err("LockedDep.${key} must be a bool")
+            }
+            i = vi + 1
+            continue
+        }
+        if key == "caps" {
+            i = lock_validate_cap_array(toks, vi, "LockedDep.caps")?
+            continue
+        }
+        if key == "allow_callbacks" {
+            i = lock_validate_str_array(toks, vi, "LockedDep.allow_callbacks")?
+            continue
+        }
+        if key == "source" {
+            // Support `.Git { url: ..., path: ..., rev: ... }` or `DepSource.Git { ... }`.
+            let si = vi
+            if (toks[si].kind) is .Dot { si += 1 }
+            else if (toks[si].kind) is .Ident {
+                while si + 2 < close_idx && (toks[si + 1].kind) is .Dot && (toks[si + 2].kind) is .Ident {
+                    si += 2
+                }
+            } else {
+                return Result.Err("invalid LockedDep.source expression")
+            }
+            if si >= close_idx || !((toks[si].kind) is .Ident) {
+                return Result.Err("invalid LockedDep.source variant")
+            }
+            if toks[si].text == "Blood" {
+                is_blood_source = true
+                i = si + 1
+                continue
+            }
+            if toks[si].text == "Git" && si + 1 < close_idx && (toks[si + 1].kind) is .LBrace {
+                let s_close = lock_find_matching(toks, si + 1, true)?
+                let p = si + 2
+                while p < s_close {
+                    if (toks[p].kind) is .Comma { p += 1; continue }
+                    if (toks[p].kind) is .Ident && p + 2 < s_close && (toks[p + 1].kind) is .Colon {
+                        let sk = toks[p].text
+                        let sv = p + 2
+                        if sk == "url" || sk == "git" || sk == "repo" || sk == "path" || sk == "commit" || sk == "rev" || sk == "hash" {
+                            if !((toks[sv].kind) is .Str) {
+                                return Result.Err("LockedDep.source.${sk} must be a string")
+                            }
+                            if sk == "url" || sk == "git" || sk == "repo" { url = toks[sv].text.clone() }
+                            else if sk == "path" { path = .Some(toks[sv].text.clone()) }
+                            else if sk == "commit" { commit = .Some(toks[sv].text.clone()) }
+                            else if sk == "rev" { rev = .Some(toks[sv].text.clone()) }
+                            p = sv + 1
+                            continue
+                        }
+                        p = lock_skip_value(toks, sv, s_close)?
+                        continue
+                    }
+                    return Result.Err("malformed field in LockedDep.source Git block")
+                }
+                i = s_close + 1
+                continue
+            }
+            i = lock_skip_value(toks, vi, close_idx)?
+            continue
+        }
+        if key == "deps" {
+            if !((toks[vi].kind) is .LBracket) {
+                return Result.Err("LockedDep.deps must be an array of strings")
+            }
+            let d_close = lock_find_matching(toks, vi, false)?
+            let p = vi + 1
+            while p < d_close {
+                if (toks[p].kind) is .Comma { p += 1; continue }
+                if (toks[p].kind) is .Str {
+                    deps.push(toks[p].text.clone())
+                    p += 1
+                    continue
+                }
+                return Result.Err("unexpected token in LockedDep.deps list")
+            }
+            i = d_close + 1
+            continue
+        }
+        i = lock_skip_value(toks, vi, close_idx)?
+    }
+    if name.is_empty() {
+        return Result.Err("LockedDep record missing required name field")
+    }
+    Result.Ok((LockedDepInfo { name, url, path, commit, rev, ref_name, is_blood_source, deps }, close_idx + 1))
+}
+
+/// Strictly parses `package.lock` text with full Blood string/raw/multiline/comment support.
+/// Requires a complete `Lock { ... }` parse with no trailing tokens and strict typing on recognized fields.
+pub fn parse_lockfile_deps_strict(lock_text: str) -> Result<Vec<LockedDepInfo>, str> {
+    let toks = lex_blood_data(lock_text)?
+    if toks.len() < 3 {
+        return Result.Err("malformed package.lock: missing top-level Lock { ... } block")
+    }
+    if !((toks[0].kind) is .Ident && toks[0].text == "Lock" && (toks[1].kind) is .LBrace) {
+        return Result.Err("malformed package.lock: expected top-level Lock { ... }")
+    }
+    let root_close = lock_find_matching(toks.view_of(), 1, true)?
+    if root_close + 1 != toks.len() {
+        return Result.Err("malformed package.lock: unexpected trailing tokens after Lock { ... }")
+    }
+    let out: Vec<LockedDepInfo> = []
+    let i: u64 = 2
+    while i < root_close {
+        if (toks[i].kind) is .Comma { i += 1; continue }
+        if !((toks[i].kind) is .Ident && i + 1 < root_close && (toks[i + 1].kind) is .Colon) {
+            return Result.Err("malformed field in package.lock Lock { ... } block")
+        }
+        let key = toks[i].text
+        let vi = i + 2
+        if vi >= root_close {
+            return Result.Err("missing value for '${key}' in package.lock")
+        }
+        if key == "deps" || key == "packages" {
+            if !((toks[vi].kind) is .LBracket) {
+                return Result.Err("malformed package.lock: '${key}' must be an array")
+            }
+            let arr_close = lock_find_matching(toks.view_of(), vi, false)?
+            let p = vi + 1
+            while p < arr_close {
+                if (toks[p].kind) is .Comma { p += 1; continue }
+                if (toks[p].kind) is .Ident && toks[p].text == "LockedDep" && p + 1 < arr_close && (toks[p + 1].kind) is .LBrace {
+                    let (ld, nxt) = parse_locked_dep(toks.view_of(), p + 1)?
+                    out.push(ld)
+                    p = nxt
+                    continue
+                }
+                return Result.Err("unexpected entry in package.lock ${key} array")
+            }
+            i = arr_close + 1
+            continue
+        }
+        if key == "schema_version" {
+            if !((toks[vi].kind) is .Other) || !is_strict_uint_str(toks[vi].text) {
+                return Result.Err("malformed package.lock: 'schema_version' must be an unsigned integer")
+            }
+            i = vi + 1
+            continue
+        }
+        if key == "grants" {
+            if !((toks[vi].kind) is .LBracket) {
+                return Result.Err("malformed package.lock: 'grants' must be an array")
+            }
+            let arr_close = lock_find_matching(toks.view_of(), vi, false)?
+            let p = vi + 1
+            while p < arr_close {
+                if (toks[p].kind) is .Comma { p += 1; continue }
+                if (toks[p].kind) is .Ident && (toks[p].text == "Grant" || toks[p].text == "LockedGrant") && p + 1 < arr_close && (toks[p + 1].kind) is .LBrace {
+                    p = validate_lock_grant_entry(toks.view_of(), p + 1)?
+                    continue
+                }
+                return Result.Err("unexpected entry in package.lock grants array")
+            }
+            i = arr_close + 1
+            continue
+        }
+        i = lock_skip_value(toks.view_of(), vi, root_close)?
+    }
+    Result.Ok(out)
+}
+
+/// Parses `LockedDep { ... }` records from `package.lock` text (empty vec on invalid input).
+pub fn parse_lockfile_deps(lock_text: str) -> Vec<LockedDepInfo> {
+    match parse_lockfile_deps_strict(lock_text) {
+        Result.Ok(v) => v
+        Result.Err(_) => []
+    }
+}
+
+/// Reads and strictly parses `<repo_canon>/package.lock` without following symlinks.
+/// Returns `Ok(.None)` only when `package.lock` does not exist; fails closed on symlink/unreadable/malformed lockfiles.
+pub fn read_and_parse_lockfile(repo_canon: str) -> Result<Option<Vec<LockedDepInfo>>, str> needs { std.sys.Fs } {
+    let lock_path = std.path.join(repo_canon, "package.lock")
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(lock_path)
+    match st_res {
+        Result.Ok(st) => {
+            if st.kind != .File {
+                return Result.Err("refusing non-regular or symlinked package.lock")
+            }
+        }
+        Result.Err(e) => {
+            if e.kind == .NotFound {
+                return Result.Ok(.None)
+            }
+            return Result.Err("failed to stat package.lock: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+    let bytes = match try transfusion.util.read_regular_bytes_nofollow(lock_path) {
+        Result.Ok(b) => b
+        Result.Err(e) => return Result.Err("failed to read package.lock: ${transfusion.util.fmt_io_err(e)}")
+    }
+    let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+    let Result.Ok(text) = text_res else {
+        return Result.Err("package.lock is not valid UTF-8")
+    }
+    let parsed = parse_lockfile_deps_strict(text)?
+    Result.Ok(.Some(parsed))
+}
+
+/// Parses the declared `to: "<ver>"` field from a `Migration { ... }` rule file strictly.
+pub fn parse_migration_declared_to(src: str) -> Result<str, str> {
+    let toks = lex_blood_data(src)?
+    if toks.len() < 3 || !((toks[0].kind) is .Ident && toks[0].text == "Migration" && (toks[1].kind) is .LBrace) {
+        return Result.Err("migration rule file missing top-level Migration { ... } block")
+    }
+    let close_idx = lock_find_matching(toks.view_of(), 1, true)?
+    if close_idx + 1 != toks.len() {
+        return Result.Err("unexpected trailing tokens after Migration { ... } block")
+    }
+    let i: u64 = 2
+    while i < close_idx {
+        if (toks[i].kind) is .Comma { i += 1; continue }
+        if (toks[i].kind) is .Ident && i + 1 < close_idx && (toks[i + 1].kind) is .Colon {
+            let key = toks[i].text
+            let vi = i + 2
+            if key == "to" && vi < close_idx && (toks[vi].kind) is .Str {
+                return Result.Ok(toks[vi].text.clone())
+            }
+            i = lock_skip_value(toks.view_of(), vi, close_idx)?
+            continue
+        }
+        i += 1
+    }
+    Result.Err("migration rule file missing declared 'to:' version field")
+}
+
+/// Checks if a directory contains at least one regular (non-symlink) `to-<X.Y.Z>.blood` file.
+pub fn dir_has_migration_files(dir: str) -> bool needs { std.sys.Fs } {
+    if !transfusion.util.is_dir(dir) { return false }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let Result.Ok(entries) = entries_res else { return false }
+    for e in entries {
+        if parse_migration_filename_ver(e.name) is .Some(_) {
+            let full = std.path.join(dir, e.name)
+            if transfusion.util.is_regular_nofollow(full) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parses `to-<X.Y.Z>.blood` filename and returns `<X.Y.Z>` if valid SemVer (rejecting u64 overflow).
+pub fn parse_migration_filename_ver(name: str) -> Option<str> {
+    if !name.starts_with("to-") || !name.ends_with(".blood") || name.len() <= 9 {
+        return .None
+    }
+    let vv: view str = name[3..name.len() - 6]
+    let ver = vv.to_owned()
+    if (try transfusion.codemod.validate_semver(ver)) is Result.Ok(_) {
+        .Some(ver)
+    } else {
+        .None
+    }
+}
+
+/// Returns known historical mandatory release migration hops inside `(from_ver, to_ver]`.
+/// `0.0.25` is an explicit known no-op interval (`to-0.0.25.blood` does not exist).
+/// Future versions (`> 0.0.30`) are discovered dynamically from disk without hardcoding required filenames.
+priv fn expected_release_hops(from_ver: str, to_ver: str) -> Result<Vec<str>, str> {
+    let known: Vec<str> = ["0.0.24", "0.0.26", "0.0.27", "0.0.28", "0.0.29", "0.0.30"]
+    let out: Vec<str> = []
+    for k in known {
+        let gt_from = match try transfusion.packs.compare_semver_strict(k, from_ver) {
+            Result.Ok(c) => c > 0
+            Result.Err(e) => return Result.Err(e.msg)
+        }
+        let le_to = match try transfusion.packs.compare_semver_strict(k, to_ver) {
+            Result.Ok(c) => c <= 0
+            Result.Err(e) => return Result.Err(e.msg)
+        }
+        if gt_from && le_to {
+            out.push(k.clone())
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Lists, validates, and sorts `to-<X.Y.Z>.blood` files in `dir` matching `(from_ver, to_ver]`:
+/// - Rejects numeric SemVer overflow (no lexical fallback).
+/// - Rejects symlinked migration files (opens via `O_NOFOLLOW`).
+/// - Validates each selected file's declared `to:` version matches its filename.
+/// - Requires coverage of all expected release hops between `from_ver` and `to_ver`.
+/// - Returns `(version, orig_path, validated_bytes)` so callers can stage validated bytes without TOCTOU.
+pub fn select_migration_rule_files(
+    dir: str,
+    from_ver: str,
+    to_ver: str,
+) -> Result<Vec<(str, str, Vec<u8>)>, str> needs { std.sys.Fs } {
+    if (try transfusion.packs.parse_semver_tuple(from_ver)) is Result.Err(e) {
+        return Result.Err(e.msg)
+    }
+    if (try transfusion.packs.parse_semver_tuple(to_ver)) is Result.Err(e) {
+        return Result.Err(e.msg)
+    }
+    if !transfusion.util.is_dir(dir) {
+        return Result.Err("migrations directory does not exist: ${dir}")
+    }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let Result.Ok(entries) = entries_res else {
+        return Result.Err("failed to list migrations directory: ${dir}")
+    }
+    let total_valid: u64 = 0
+    let matched: Vec<(str, str, Vec<u8>)> = []
+    let matched_vers: Set<str> = Set.new()
+    for e in entries {
+        if e.name.starts_with("to-") && e.name.ends_with(".blood") {
+            let .Some(ver) = parse_migration_filename_ver(e.name) else {
+                return Result.Err("invalid or overflowing semver in migration filename: ${e.name}")
+            }
+            let full = std.path.join(dir, e.name)
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(full)
+            match st_res {
+                Result.Ok(st) => {
+                    if st.kind == .Symlink {
+                        return Result.Err("refusing symlinked migration rule file: ${e.name}")
+                    }
+                    if st.kind != .File { continue }
+                }
+                Result.Err(ioe) => return Result.Err("failed to stat migration rule ${e.name}: ${transfusion.util.fmt_io_err(ioe)}")
+            }
+            total_valid += 1
+            let cmp_from = match try transfusion.packs.compare_semver_strict(ver, from_ver) {
+                Result.Ok(c) => c
+                Result.Err(err) => return Result.Err(err.msg)
+            }
+            let cmp_to = match try transfusion.packs.compare_semver_strict(ver, to_ver) {
+                Result.Ok(c) => c
+                Result.Err(err) => return Result.Err(err.msg)
+            }
+            if cmp_from > 0 && cmp_to <= 0 {
+                let bytes = match try transfusion.util.read_regular_bytes_nofollow(full) {
+                    Result.Ok(b) => b
+                    Result.Err(ioe) => return Result.Err("failed to read migration rule ${e.name}: ${transfusion.util.fmt_io_err(ioe)}")
+                }
+                let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+                let Result.Ok(text) = text_res else {
+                    return Result.Err("migration rule ${e.name} is not valid UTF-8")
+                }
+                let declared_to = match parse_migration_declared_to(text) {
+                    Result.Ok(dt) => dt
+                    Result.Err(pe) => return Result.Err("invalid migration rule ${e.name}: ${pe}")
+                }
+                if declared_to != ver {
+                    return Result.Err("migration rule ${e.name} declares to: \"${declared_to}\", expected \"${ver}\"")
+                }
+                let _ = matched_vers.insert(ver.clone())
+                matched.push((ver, full, bytes))
+            }
+        }
+    }
+    if total_valid == 0 {
+        return Result.Err("no to-X.Y.Z.blood migration files found in ${dir}")
+    }
+    let expected = expected_release_hops(from_ver, to_ver)?
+    let missing: Vec<str> = []
+    for hop in expected {
+        if !matched_vers.contains(hop) {
+            missing.push("to-${hop}.blood")
+        }
+    }
+    if missing.len() > 0 {
+        return Result.Err("migrations directory ${dir} is missing required release hop(s) for ${from_ver} -> ${to_ver}: ${std.text.join(missing, ", ")}")
+    }
+    matched.sort_by({ a, b =>
+        let c = transfusion.packs.compare_semver(a.0, b.0)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    })
+    Result.Ok(matched)
+}
+
+/// Returns true if `dir` is a valid Blood std-store containing regular file `sysroot.k2`.
+pub fn is_valid_std_store(dir: str) -> bool needs { std.sys.Fs } {
+    if !transfusion.util.is_dir(dir) { return false }
+    transfusion.util.is_regular_nofollow(std.path.join(dir, "sysroot.k2"))
+        || transfusion.util.is_file(std.path.join(dir, "sysroot.k2"))
+}
+
+/// Canonicalizes and validates a `--std-store` directory before passing `BLOOD_STD_STORE` to children.
+pub fn validate_std_store_dir(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if dir.trim().is_empty() {
+        return Result.Err("--std-store directory path is empty")
+    }
+    let canon = try { std.sys.Fs.resolve(dir)? } catch {
+        e => return Result.Err("--std-store directory cannot be resolved (${dir}): ${transfusion.util.fmt_io_err(e)}")
+    }
+    if !canon.starts_with("/") || !is_valid_std_store(canon) {
+        return Result.Err("--std-store directory is missing sysroot.k2: ${dir}")
+    }
+    Result.Ok(canon)
+}
+
+priv fn j_obj_str(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<str> {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == key {
+                    return match tree.nodes[f.val] {
+                        .Str { value } => .Some(value.clone())
+                        _ => .None
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn j_obj_is_null_or_absent(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> bool {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == key {
+                    return (tree.nodes[f.val]) is .Null
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn is_executable_file(p: str) -> bool needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))
+    match st_res {
+        Result.Ok(st) => st.kind == .File && (st.mode.to_u32() & 73u32) != 0u32
+        Result.Err(_) => false
+    }
+}
+
+priv struct BloodxDoctorInfo {
+    mode: str,
+    compiler: str,
+    std_store: Option<str>,
+}
+
+/// Probes `<wrapper> --doctor --json` inside `repo_canon` with scrubbed environment and strict validation.
+priv fn probe_bloodx_doctor(
+    bin: str,
+    repo_canon: str,
+    offline: bool,
+    allow_local_git: bool,
+) -> Result<BloodxDoctorInfo, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let probe_cfg = transfusion.util.BloodEnvConfig {
+        offline,
+        allow_local_git,
+        std_store: .None,
+        unset_std_store: true,
+        bloodx_mode: .None,
+        bloodx_fork_std_store: .None,
+        scrub_bloodx: true,
+        unset_blood_db: true,
+    }
+    let res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(
+        bin,
+        ["--doctor", "--json"],
+        repo_canon,
+        10_000_000_000,
+        probe_cfg,
+    )
+    let out = match res {
+        Result.Ok(o) => o
+        Result.Err(e) => return Result.Err("failed to execute wrapper ${bin} --doctor --json: ${transfusion.util.fmt_io_err(e)}")
+    }
+    if out.timed_out || out.stdout_truncated || out.stderr_truncated {
+        return Result.Err("wrapper ${bin} --doctor --json timed out or output truncated")
+    }
+    if out.exit_code != .Some(0) {
+        let diag = "${out.stdout.trim()} ${out.stderr.trim()}".trim()
+        return Result.Err("wrapper ${bin} --doctor --json failed: ${if diag.is_empty() { "nonzero exit" } else { diag }}")
+    }
+    let trimmed = out.stdout.trim()
+    let tree = match try transfusion.json_strict.parse_strict_json(trimmed) {
+        Result.Ok(t) => t
+        Result.Err(e) => return Result.Err("wrapper ${bin} --doctor --json emitted invalid JSON: ${e.msg}")
+    }
+    let .Some(mode) = j_obj_str(tree, tree.root, "mode") else {
+        return Result.Err("wrapper ${bin} --doctor --json missing string 'mode' field")
+    }
+    if mode != "stock" && mode != "fork" {
+        return Result.Err("wrapper ${bin} --doctor --json reported invalid mode '${mode}' (expected stock or fork)")
+    }
+    let .Some(compiler) = j_obj_str(tree, tree.root, "compiler") else {
+        return Result.Err("wrapper ${bin} --doctor --json missing string 'compiler' field")
+    }
+    if compiler.is_empty() || !is_executable_file(compiler) {
+        return Result.Err("wrapper ${bin} --doctor --json reported non-executable compiler path: ${compiler}")
+    }
+    let std_store: Option<str> = if j_obj_is_null_or_absent(tree, tree.root, "std_store") {
+        .None
+    } else {
+        let .Some(ss) = j_obj_str(tree, tree.root, "std_store") else {
+            return Result.Err("wrapper ${bin} --doctor --json has non-string std_store field")
+        }
+        let canon_ss = validate_std_store_dir(ss)?
+        .Some(canon_ss)
+    }
+    Result.Ok(BloodxDoctorInfo { mode, compiler: transfusion.util.canonicalize_or(compiler), std_store })
+}
+
+priv fn bundled_migrations_for_exe(exe_path: str) -> Option<str> needs { std.sys.Fs } {
+    if exe_path.is_empty() || !exe_path.contains("/") { return .None }
+    let dir = transfusion.util.path_parent_or_dot(exe_path)
+    let c1 = std.path.join(dir, "share/migrations")
+    if dir_has_migration_files(c1) { return .Some(c1) }
+    let parent = transfusion.util.path_parent_or_dot(dir)
+    let c2 = std.path.join(parent, "share/blood/migrations")
+    if dir_has_migration_files(c2) { return .Some(c2) }
+    .None
+}
+
+priv fn discover_fallback_migrations(
+    exe_path: str,
+    to_ver: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !exe_path.is_empty() && exe_path.contains("/") {
+        let dir = transfusion.util.path_parent_or_dot(exe_path)
+        let parent = transfusion.util.path_parent_or_dot(dir)
+        let cands: Vec<str> = [
+            std.path.join(parent, "releases/migrations"),
+            std.path.join(dir, "releases/migrations"),
+            std.path.join(dir, "migrations"),
+            std.path.join(parent, "migrations"),
+        ]
+        for c in cands {
+            if dir_has_migration_files(c) {
+                return .Some(transfusion.util.canonicalize_or(c))
+            }
+        }
+    }
+    if (to_ver) is .Some(tv) {
+        if (std.sys.Env.var_non_empty("HOME")) is .Some(home) {
+            let s1 = std.path.join(home, ".local/lib/blood/v${tv}/share/migrations")
+            if dir_has_migration_files(s1) { return .Some(s1) }
+            let s2 = std.path.join(home, ".blood/toolchains/v${tv}/share/migrations")
+            if dir_has_migration_files(s2) { return .Some(s2) }
+        }
+    }
+    .None
+}
+
+/// Request parameters for `detect_toolchain_info`.
+pub struct ToolchainDetectReq {
+    pub repo_canon: str,
+    pub requested_blood: str,
+    pub resolved_blood: str,
+    pub version: Option<str>,
+    pub to_ver: Option<str>,
+    pub explicit_std_store: Option<str> = .None,
+    pub explicit_migrations_dir: Option<str> = .None,
+    pub offline: bool = true,
+    pub allow_local_git: bool = false,
+}
+
+/// Detects toolchain kind (`stock`, `fork`, `wrapper`), std-store pairing, and migrations dir.
+/// Fails closed on invalid `bloodx` wrapper metadata (`wrapper_error != .None`) and never
+/// misclassifies a renamed stock `blood` binary as a fork.
+pub fn detect_toolchain_info(
+    req: ToolchainDetectReq,
+) -> ToolchainInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let req_leaf = transfusion.util.path_file_name(req.requested_blood)
+    let res_leaf = transfusion.util.path_file_name(req.resolved_blood)
+    let kind = "stock"
+    let variant = "stock"
+    let underlying: Option<str> = .None
+    let doctor_store: Option<str> = .None
+    let wrapper_error: Option<str> = .None
+
+    let is_wrapper_name = req_leaf == "bloodx" || res_leaf == "bloodx"
+    if is_wrapper_name {
+        kind = "wrapper"
+        if req.resolved_blood.is_empty() {
+            variant = "wrapper:invalid"
+            wrapper_error = .Some("wrapper binary could not be resolved: ${req.requested_blood}")
+        } else {
+            match probe_bloodx_doctor(req.resolved_blood, req.repo_canon, req.offline, req.allow_local_git) {
+                Result.Ok(doc) => {
+                    variant = if doc.mode == "fork" { "wrapper:fork" } else { "wrapper:stock" }
+                    underlying = .Some(doc.compiler)
+                    doctor_store = doc.std_store
+                }
+                Result.Err(err_msg) => {
+                    variant = "wrapper:invalid"
+                    wrapper_error = .Some(err_msg)
+                }
+            }
+        }
+    }
+
+    let eff_exe = underlying ?? req.resolved_blood
+    if kind != "wrapper" && !eff_exe.is_empty() && eff_exe.contains("/") {
+        let has_bundled = (bundled_migrations_for_exe(eff_exe)) is .Some(_)
+        let dir = transfusion.util.path_parent_or_dot(eff_exe)
+        let parent = transfusion.util.path_parent_or_dot(dir)
+        let has_checkout_migs = dir_has_migration_files(std.path.join(parent, "releases/migrations"))
+        let has_checkout_src = transfusion.util.is_dir(std.path.join(parent, "compiler"))
+            && transfusion.util.is_dir(std.path.join(parent, "std"))
+        // Only classify as a fork when compiler checkout markers exist (not merely a renamed basename).
+        if !has_bundled && has_checkout_migs && has_checkout_src {
+            kind = "fork"
+            variant = "fork"
+        }
+    }
+
+    // Stdlib pairing: explicit --std-store > wrapper doctor > safe sibling for confirmed fork.
+    // Never auto-pair ambient BLOOD_STD_STORE or sibling std-store onto a stock compiler.
+    let std_store: Option<str> = .None
+    let std_store_source = "bundled"
+    if (req.explicit_std_store) is .Some(es) {
+        if (validate_std_store_dir(es)) is Result.Ok(canon_es) {
+            std_store = .Some(canon_es)
+        }
+        std_store_source = "explicit"
+    } else if kind == "wrapper" {
+        if (doctor_store) is .Some(ds) {
+            std_store = .Some(ds)
+            std_store_source = "wrapper"
+        }
+    } else if kind == "fork" {
+        if eff_exe.contains("/") {
+            let sibling = std.path.join(transfusion.util.path_parent_or_dot(eff_exe), "std-store")
+            if (validate_std_store_dir(sibling)) is Result.Ok(canon_sib) {
+                std_store = .Some(canon_sib)
+                std_store_source = "sibling"
+            }
+        }
+    }
+
+    // Migrations discovery: explicit --migrations-dir > bundled > checkout/stock fallback > missing.
+    let migrations_dir: Option<str> = .None
+    let migrations_mode = "missing"
+    if (req.explicit_migrations_dir) is .Some(emd) {
+        migrations_dir = .Some(transfusion.util.canonicalize_or(emd))
+        migrations_mode = "rules_dir"
+    } else if (bundled_migrations_for_exe(eff_exe)) is .Some(bdir) {
+        migrations_dir = .Some(bdir)
+        migrations_mode = "bundled"
+    } else if (discover_fallback_migrations(eff_exe, req.to_ver)) is .Some(fdir) {
+        migrations_dir = .Some(fdir)
+        migrations_mode = "rules_dir"
+    }
+
+    ToolchainInfo {
+        requested: req.requested_blood.clone(),
+        resolved: req.resolved_blood.clone(),
+        kind,
+        variant,
+        underlying,
+        std_store,
+        std_store_source,
+        migrations_dir,
+        migrations_mode,
+        version: req.version.clone(),
+        wrapper_error,
+    }
+}
+
+/// Options governing compiler isolation and std-store pairing for `build_blood_env_config`.
+pub struct BloodEnvOptions {
+    pub offline: bool = false,
+    pub allow_local_git: bool = false,
+    pub explicit_std_store: Option<str> = .None,
+    pub blood_db: Option<str> = .None,
+    pub blood_pkg_cache: Option<str> = .None,
+}
+
+/// Builds a `BloodEnvConfig` from a detected `ToolchainInfo` and CLI flags.
+pub fn build_blood_env_config(
+    tc: ToolchainInfo,
+    opts: BloodEnvOptions,
+) -> transfusion.util.BloodEnvConfig {
+    let unset_std = tc.kind == "stock" && (opts.explicit_std_store) is .None
+    let eff_store: Option<str> = if (opts.explicit_std_store) is .Some(_) {
+        tc.std_store.clone()
+    } else if tc.kind == "fork" {
+        tc.std_store.clone()
+    } else {
+        .None
+    }
+    let bx_mode: Option<str> = if tc.kind == "wrapper" {
+        if tc.variant == "wrapper:fork" { .Some("fork") } else { .Some("stock") }
+    } else {
+        .None
+    }
+    let bx_fork_store: Option<str> = if tc.kind == "wrapper" && (opts.explicit_std_store) is .Some(_) {
+        tc.std_store.clone()
+    } else {
+        .None
+    }
+    transfusion.util.BloodEnvConfig {
+        offline: opts.offline,
+        allow_local_git: opts.allow_local_git,
+        std_store: eff_store,
+        unset_std_store: unset_std,
+        bloodx_mode: bx_mode,
+        bloodx_fork_std_store: bx_fork_store,
+        scrub_bloodx: true,
+        blood_db: opts.blood_db.clone(),
+        unset_blood_db: (opts.blood_db) is .None,
+        blood_pkg_cache: opts.blood_pkg_cache.clone(),
+        unset_pkg_cache: false,
+    }
+}
+
+/// Recursively copies regular repository files (plus explicit workspace member dirs) into `dst_root`
+/// for isolated read-only previews. Uses no-follow walk and fails closed on ANY read/write error.
+pub fn copy_repo_for_preview_with_members(
+    src_root: str,
+    dst_root: str,
+    extra_member_dirs: [str],
+) -> Result<(), str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let wr: Result<(), std.sys.IoError> = try transfusion.util.walk_files_with_extra_dirs(src_root, extra_member_dirs, mut files)
+    if (wr) is Result.Err(e) {
+        return Result.Err("failed to walk repo for preview: ${transfusion.util.fmt_io_err(e)}")
+    }
+    let prefix = if src_root.ends_with("/") { src_root.clone() } else { "${src_root}/" }
+    for abs in files {
+        if !abs.starts_with(prefix) { continue }
+        let rel_v: view str = abs[prefix.len()..abs.len()]
+        let rel = rel_v.to_owned()
+        let dst = std.path.join(dst_root, rel)
+        let parent = transfusion.util.path_parent_or_dot(dst)
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        if (mk) is Result.Err(e) {
+            return Result.Err("failed to create preview dir ${parent}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        let bytes = match try transfusion.util.read_regular_bytes_nofollow(abs) {
+            Result.Ok(b) => b
+            Result.Err(e) => return Result.Err("failed to read preview source file ${rel}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        let w: Result<(), std.sys.IoError> = try std.sys.Fs.write(dst, bytes)
+        if (w) is Result.Err(e) {
+            return Result.Err("failed to copy preview file ${rel}: ${transfusion.util.fmt_io_err(e)}")
+        }
+    }
+    Result.Ok(())
+}
+
+/// Formats a relative manifest path under `repo_canon` cleanly.
+priv fn rel_under(repo_canon: str, abs_path: str) -> str {
+    let pref = if repo_canon.ends_with("/") { repo_canon.clone() } else { "${repo_canon}/" }
+    if abs_path.starts_with(pref) {
+        let v: view str = abs_path[pref.len()..abs_path.len()]
+        v.to_owned()
+    } else {
+        transfusion.util.path_file_name(abs_path)
+    }
+}
+
+priv fn dep_identity_key(name: str, repo_path: str, sub_path: Option<str>) -> str {
+    "${name}\0${repo_path}\0${sub_path ?? ""}"
+}
+
+/// Collects local Git dependencies across root + member manifests and `package.lock`:
+/// - Classifies local sources BEFORE probing the filesystem, reporting malformed local URLs/subpaths.
+/// - NEVER probes local git repos when `allow_local_git == false`.
+/// - Parses `package.lock` strictly and deduplicates by resolved `(name, repo_path, sub_path)` identity.
+/// - Counts BOTH direct dep stale pins AND refreshable `Grant` stale pins in `stale_pin_count`.
+pub fn collect_workspace_inventory_checked(
+    repo_canon: str,
+    manifest_kind: str,
+    manifests: [(str, transfusion.manifest_ast.ManifestAst)],
+    allow_local_git: bool,
+    toolchain: ToolchainInfo,
+) -> WorkspaceInventoryOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let member_count: u64 = if manifest_kind == "workspace" && manifests.len() > 0 {
+        manifests.len() - 1
+    } else {
+        manifests.len()
+    }
+    let deps: Vec<LocalGitDep> = []
+    let direct_keys: Set<str> = Set.new()
+    let url_to_head: Map<str, str> = Map.new()
+    let url_to_err: Map<str, str> = Map.new()
+    let resolved_urls: Set<str> = Set.new()
+    let malformed_local_issues: Vec<(str, str)> = []
+    let probe_issues: Vec<(str, str)> = []
+
+    for pair in manifests {
+        let m_rel = rel_under(repo_canon, pair.0)
+        let ast = pair.1
+        let all_ds: Vec<transfusion.manifest_ast.DepNode> = []
+        for d in ast.deps { all_ds.push(d.clone()) }
+        for d in ast.test_deps { all_ds.push(d.clone()) }
+        for d in all_ds {
+            if (d.source) is .Git { url, path, rev, .. } {
+                match classify_git_url(url, path) {
+                    .Remote => continue
+                    .LocalMalformed { reason } => {
+                        malformed_local_issues.push((m_rel.clone(), "dep '${d.name}': ${reason}"))
+                        continue
+                    }
+                    .LocalValid { repo_path } => {
+                        let _ = direct_keys.insert(dep_identity_key(d.name, repo_path, path))
+                        let head: Option<str> = if allow_local_git {
+                            if resolved_urls.insert(url.clone()) {
+                                match resolve_git_head_checked(repo_path) {
+                                    .Ok { sha } => url_to_head.insert(url.clone(), sha)
+                                    .NotARepo { reason } => url_to_err.insert(url.clone(), reason)
+                                    .ProbeFailed { reason } => url_to_err.insert(url.clone(), reason)
+                                }
+                            }
+                            if (path) is .Some(sp) {
+                                if (url_to_head.get_view(url)) is .Some(_) {
+                                    let rcanon = transfusion.util.canonicalize_or(repo_path)
+                                    if (validate_local_subpath_confined(rcanon, sp)) is Result.Err(sperr) {
+                                        probe_issues.push((d.name.clone(), sperr))
+                                    }
+                                }
+                            }
+                            if (url_to_err.get_cloned(url)) is .Some(perr) {
+                                probe_issues.push((d.name.clone(), perr))
+                            }
+                            url_to_head.get_cloned(url)
+                        } else {
+                            .None
+                        }
+                        let rev_s: Option<str> = match rev { .Some(rv) => .Some(rv.value.clone()), .None => .None }
+                        let stale = match (rev_s, head) {
+                            (.Some(r), .Some(h)) => transfusion.manifest_ast.is_hex40(r) && r != h
+                            _ => false
+                        }
+                        deps.push(LocalGitDep {
+                            name: d.name.clone(),
+                            url: url.clone(),
+                            repo_path,
+                            sub_path: path.clone(),
+                            rev: rev_s,
+                            manifest: m_rel.clone(),
+                            transitive: false,
+                            via: .None,
+                            head_rev: head,
+                            stale,
+                        })
+                    }
+                }
+            }
+        }
+        for g in ast.grants {
+            if g.source_kind != "Git" && (g.git_url) is .None { continue }
+            let .Some(url) = g.git_url else {
+                malformed_local_issues.push((m_rel.clone(), "grant: Git source missing valid string url"))
+                continue
+            }
+            match classify_git_url(url, g.git_path) {
+                .Remote => continue
+                .LocalMalformed { reason } => {
+                    malformed_local_issues.push((m_rel.clone(), "grant: ${reason}"))
+                    continue
+                }
+                .LocalValid { repo_path } => {
+                    let gname = if g.via.len() > 0 { g.via[g.via.len() - 1].value.clone() } else { "grant" }
+                    let _ = direct_keys.insert(dep_identity_key(gname, repo_path, g.git_path))
+                    let via_s: Option<str> = if g.via.len() > 1 {
+                        let vs: Vec<str> = []
+                        for v in g.via { vs.push(v.value.clone()) }
+                        .Some(std.text.join(vs, " -> "))
+                    } else {
+                        .None
+                    }
+                    let head: Option<str> = if allow_local_git {
+                        if resolved_urls.insert(url.clone()) {
+                            match resolve_git_head_checked(repo_path) {
+                                .Ok { sha } => url_to_head.insert(url.clone(), sha)
+                                .NotARepo { reason } => url_to_err.insert(url.clone(), reason)
+                                .ProbeFailed { reason } => url_to_err.insert(url.clone(), reason)
+                            }
+                        }
+                        if (g.git_path) is .Some(sp) {
+                            if (url_to_head.get_view(url)) is .Some(_) {
+                                let rcanon = transfusion.util.canonicalize_or(repo_path)
+                                if (validate_local_subpath_confined(rcanon, sp)) is Result.Err(sperr) {
+                                    probe_issues.push((gname.clone(), sperr))
+                                }
+                            }
+                        }
+                        if (url_to_err.get_cloned(url)) is .Some(perr) {
+                            probe_issues.push((gname.clone(), perr))
+                        }
+                        url_to_head.get_cloned(url)
+                    } else {
+                        .None
+                    }
+                    let rev_s: Option<str> = match g.git_rev { .Some(rv) => .Some(rv.value.clone()), .None => .None }
+                    let stale = match (rev_s, head) {
+                        (.Some(r), .Some(h)) => transfusion.manifest_ast.is_hex40(r) && r != h
+                        _ => false
+                    }
+                    deps.push(LocalGitDep {
+                        name: gname,
+                        url: url.clone(),
+                        repo_path,
+                        sub_path: g.git_path.clone(),
+                        rev: rev_s,
+                        manifest: m_rel.clone(),
+                        transitive: true,
+                        via: via_s,
+                        head_rev: head,
+                        stale,
+                    })
+                }
+            }
+        }
+    }
+
+    // Strictly parse package.lock for transitive local Git dependencies.
+    let lockfile_error: Option<str> = .None
+    match read_and_parse_lockfile(repo_canon) {
+        Result.Err(lerr) => {
+            lockfile_error = .Some(lerr)
+        }
+        Result.Ok(.None) => {}
+        Result.Ok(.Some(locked)) => {
+            let parent_of: Map<str, str> = Map.new()
+            for ld in locked {
+                for child in ld.deps {
+                    if !parent_of.contains(child) {
+                        parent_of.insert(child.clone(), ld.name.clone())
+                    }
+                }
+            }
+            let seen_trans: Set<str> = Set.new()
+            for ld in locked {
+                if ld.url.is_empty() { continue }
+                match classify_git_url(ld.url, ld.path) {
+                    .Remote => continue
+                    .LocalMalformed { reason } => {
+                        malformed_local_issues.push(("package.lock", "locked dep '${ld.name}': ${reason}"))
+                        continue
+                    }
+                    .LocalValid { repo_path } => {
+                        let key = dep_identity_key(ld.name, repo_path, ld.path)
+                        if direct_keys.contains(key) { continue }
+                        if !seen_trans.insert(key) { continue }
+                        let head: Option<str> = if allow_local_git {
+                            if resolved_urls.insert(ld.url.clone()) {
+                                match resolve_git_head_checked(repo_path) {
+                                    .Ok { sha } => url_to_head.insert(ld.url.clone(), sha)
+                                    .NotARepo { reason } => url_to_err.insert(ld.url.clone(), reason)
+                                    .ProbeFailed { reason } => url_to_err.insert(ld.url.clone(), reason)
+                                }
+                            }
+                            if (ld.path) is .Some(sp) {
+                                if (url_to_head.get_view(ld.url)) is .Some(_) {
+                                    let rcanon = transfusion.util.canonicalize_or(repo_path)
+                                    if (validate_local_subpath_confined(rcanon, sp)) is Result.Err(sperr) {
+                                        probe_issues.push((ld.name.clone(), sperr))
+                                    }
+                                }
+                            }
+                            if (url_to_err.get_cloned(ld.url)) is .Some(perr) {
+                                probe_issues.push((ld.name.clone(), perr))
+                            }
+                            url_to_head.get_cloned(ld.url)
+                        } else {
+                            .None
+                        }
+                        let locked_rev: Option<str> = match ld.commit {
+                            .Some(c) => .Some(c.clone())
+                            .None => ld.rev.clone()
+                        }
+                        let stale = match (locked_rev, head) {
+                            (.Some(r), .Some(h)) => transfusion.manifest_ast.is_hex40(r) && r != h
+                            _ => false
+                        }
+                        deps.push(LocalGitDep {
+                            name: ld.name.clone(),
+                            url: ld.url.clone(),
+                            repo_path,
+                            sub_path: ld.path.clone(),
+                            rev: locked_rev,
+                            manifest: "package.lock",
+                            transitive: true,
+                            via: parent_of.get_cloned(ld.name),
+                            head_rev: head,
+                            stale,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Count BOTH direct dep stale pins AND refreshable Grant stale pins (all manifest-resident pins).
+    let stale_count: u64 = 0
+    for d in deps {
+        if d.stale && d.manifest != "package.lock" {
+            stale_count += 1
+        }
+    }
+    let inv = WorkspaceInventory {
+        manifest_kind: manifest_kind.clone(),
+        member_count,
+        local_git_count: deps.len(),
+        local_git_deps: deps,
+        stale_pin_count: stale_count,
+        has_local_git: deps.len() > 0,
+        allow_local_git,
+        toolchain: toolchain.clone(),
+    }
+    WorkspaceInventoryOutcome {
+        inventory: inv,
+        url_to_head,
+        malformed_local_issues,
+        probe_issues,
+        lockfile_error,
+    }
+}

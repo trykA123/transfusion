@@ -1,0 +1,450 @@
+namespace transfusion.ratchet
+
+
+/// Maximum permitted `--runs` iteration count.
+pub const MAX_RUNS: u64 = 1000
+
+/// Default absolute latency noise floor (microseconds).
+pub const DEFAULT_ABS_NOISE_FLOOR_US: u64 = 500
+
+pub struct RatchetConfig {
+    pub old_bin: str,
+    pub new_bin: str,
+    pub args: Vec<str>,
+    pub runs: u64,
+    pub max_regression_pct: f64,
+    pub max_size_growth_pct: f64,
+    pub compare_json: bool,
+    pub ignore_stdout: bool,
+    pub timeout_secs: u64,
+    pub allow_nonzero: bool,
+    pub abs_noise_floor_us: u64,
+    pub stdin_bytes: Vec<u8> = [],
+}
+
+pub struct RatchetReport {
+    pub ok: bool,
+    pub old_bin: str,
+    pub new_bin: str,
+    pub runs: u64,
+    pub run_order: Vec<str>,
+    pub old_exit_code: Option<i32>,
+    pub new_exit_code: Option<i32>,
+    pub parity_ok: bool,
+    pub stderr_match: bool,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub size_delta_pct: Option<f64>,
+    pub size_ok: bool,
+    pub old_median_us: u64,
+    pub new_median_us: u64,
+    pub old_iqr_us: u64,
+    pub new_iqr_us: u64,
+    pub abs_noise_floor_us: u64,
+    pub latency_delta_us: i64,
+    pub latency_delta_pct: Option<f64>,
+    pub latency_ok: bool,
+    pub old_samples_us: Vec<u64>,
+    pub new_samples_us: Vec<u64>,
+    pub failures: Vec<str>,
+}
+
+/// Computes the interquartile range (`p75 - p25`) of unsigned microsecond samples.
+pub fn iqr(mut values: Vec<u64>) -> u64 {
+    let n = values.len()
+    if n < 2 {
+        return 0
+    }
+    values.sort()
+    let q1 = values[n / 4]
+    let q3 = values[(n * 3) / 4]
+    if q3 >= q1 { q3 - q1 } else { 0 }
+}
+
+/// Checks whether a latency delta passes against `max(pct_budget_us, abs_noise_floor_us)`.
+pub fn latency_within_budget(
+    old_median_us: u64,
+    new_median_us: u64,
+    max_regression_pct: f64,
+    abs_noise_floor_us: u64,
+) -> bool {
+    if new_median_us <= old_median_us {
+        return true
+    }
+    let delta_us = (new_median_us - old_median_us).to_f64()
+    let pct_budget_us = old_median_us.to_f64() * (max_regression_pct / 100.0)
+    let floor_f = abs_noise_floor_us.to_f64()
+    let budget_us = if pct_budget_us > floor_f { pct_budget_us } else { floor_f }
+    delta_us <= budget_us
+}
+
+/// Computes the lower-averaged median of a slice of unsigned microsecond samples.
+pub fn median(mut values: Vec<u64>) -> u64 {
+    if values.len() == 0 {
+        return 0
+    }
+    values.sort()
+    let mid = values.len() / 2
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        let a = values[mid - 1]
+        let b = values[mid]
+        a + (b - a) / 2
+    }
+}
+
+/// Computes percentage delta `(new - old) / old * 100`, returning `None` for 0 -> positive.
+pub fn delta_pct(old: f64, new: f64) -> Option<f64> {
+    if old <= 0.0 {
+        if new <= 0.0 { .Some(0.0) } else { .None }
+    } else {
+        .Some(((new - old) / old) * 100.0)
+    }
+}
+
+priv fn fmt_pct_2(v: f64) -> str {
+    let s = ""
+    std.text.push_f64(mut s, v, 2)
+    s
+}
+
+priv fn fmt_signed_pct_2(opt: Option<f64>) -> str {
+    match opt {
+        .Some(v) => {
+            if v >= 0.0 {
+                "+${fmt_pct_2(v)}%"
+            } else {
+                "${fmt_pct_2(v)}%"
+            }
+        }
+        .None => "inf"
+    }
+}
+
+priv fn opt_i32_eq(a: Option<i32>, b: Option<i32>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn fmt_opt_i32(opt: Option<i32>) -> str {
+    match opt {
+        .Some(v) => "Some(${v})"
+        .None => "None"
+    }
+}
+
+/// Verifies stdout parity strictly using canonical JSON comparison when `compare_json` is set.
+pub fn verify_stdout_parity(cfg: RatchetConfig, old_out: str, new_out: str) -> () fails { transfusion.util.MsgError } {
+    if cfg.compare_json {
+        let old_val = try {
+            transfusion.json_strict.parse_strict_json(old_out)?
+        } catch {
+            e => fail transfusion.util.MsgError { msg: "old-bin invalid JSON: ${e.msg}" }
+        }
+        let new_val = try {
+            transfusion.json_strict.parse_strict_json(new_out)?
+        } catch {
+            e => fail transfusion.util.MsgError { msg: "new-bin invalid JSON: ${e.msg}" }
+        }
+        if !transfusion.json_strict.canonical_eq(old_val, new_val) {
+            fail transfusion.util.MsgError { msg: "canonical JSON stdout mismatch" }
+        }
+    } else if !cfg.ignore_stdout && old_out != new_out {
+        fail transfusion.util.MsgError { msg: "stdout mismatch" }
+    }
+}
+
+priv fn raw_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Verifies byte-exact stdout parity (or canonical strict UTF-8 JSON when `compare_json` is set).
+pub fn verify_stdout_bytes_parity(cfg: RatchetConfig, old_out: [u8], new_out: [u8]) -> () fails { transfusion.util.MsgError } {
+    if cfg.compare_json {
+        let ob = std.bytes.Bytes.new()
+        ob.push_bytes(old_out)
+        let nb = std.bytes.Bytes.new()
+        nb.push_bytes(new_out)
+        let old_s = try { std.bytes.Bytes.to_str(ob)? } catch { Malformed { .. } => fail transfusion.util.MsgError { msg: "old-bin invalid UTF-8 JSON" } }
+        let new_s = try { std.bytes.Bytes.to_str(nb)? } catch { Malformed { .. } => fail transfusion.util.MsgError { msg: "new-bin invalid UTF-8 JSON" } }
+        verify_stdout_parity(cfg, old_s, new_s)?
+    } else if !cfg.ignore_stdout && !raw_bytes_eq(old_out, new_out) {
+        fail transfusion.util.MsgError { msg: "stdout mismatch" }
+    }
+}
+
+priv fn run_ratchet_bin(
+    bin: str,
+    args: [str],
+    timeout_ns: u64,
+    stdin_bytes: [u8],
+) -> transfusion.port_exec.RunRawOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let ov = transfusion.util.blood_isolation_overrides()
+    let unsets = transfusion.util.collect_bloodx_env_keys()
+    unsets.push("BLOOD_PKG_ALLOW_LOCAL")
+    unsets.push("BLOOD_PKG_OFFICIAL_REPO")
+    let envp = transfusion.util.build_envp_with_unsets(ov.view_of(), unsets.view_of())
+    transfusion.port_exec.run_command_raw_env_stdin(
+        bin, args, "", timeout_ns, envp.view_of(), transfusion.util.MAX_CAPTURE_BYTES, stdin_bytes,
+    )?
+}
+
+/// Runs the ABBA parity, latency, and binary size ratchet between two binaries.
+pub fn run_ratchet(cfg: RatchetConfig) -> RatchetReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if cfg.runs == 0 || cfg.runs > MAX_RUNS {
+        fail transfusion.util.MsgError { msg: "--runs must be in 1..=${MAX_RUNS}" }
+    }
+    let old_st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cfg.old_bin))?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to stat old-bin ${cfg.old_bin}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let new_st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cfg.new_bin))?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to stat new-bin ${cfg.new_bin}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let old_bytes = old_st.len
+    let new_bytes = new_st.len
+    let eff_secs = if cfg.timeout_secs == 0 { 1 } else { cfg.timeout_secs }
+    let timeout_ns = transfusion.util.secs_to_ns(eff_secs)
+
+    let warm_old = try {
+        run_ratchet_bin(cfg.old_bin, cfg.args.view_of(), timeout_ns, cfg.stdin_bytes.view_of())?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to run old-bin ${cfg.old_bin}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let warm_new = try {
+        run_ratchet_bin(cfg.new_bin, cfg.args.view_of(), timeout_ns, cfg.stdin_bytes.view_of())?
+    } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to run new-bin ${cfg.new_bin}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+
+    let failures: Vec<str> = []
+    let parity_ok = true
+    let stderr_match = true
+    if warm_old.timed_out || warm_new.timed_out {
+        failures.push("warmup run timed out")
+    }
+    if warm_old.stdout_truncated || warm_new.stdout_truncated {
+        parity_ok = false
+        failures.push("warmup stdout truncated")
+    }
+    if warm_old.stderr_truncated || warm_new.stderr_truncated {
+        stderr_match = false
+        parity_ok = false
+        failures.push("warmup stderr truncated")
+    }
+    if (warm_old.exit_code) is .None || (warm_new.exit_code) is .None {
+        parity_ok = false
+        failures.push("abnormal termination (no exit code): old=${fmt_opt_i32(warm_old.exit_code)} new=${fmt_opt_i32(warm_new.exit_code)}")
+    }
+    if !opt_i32_eq(warm_old.exit_code, warm_new.exit_code) {
+        parity_ok = false
+        failures.push("exit code mismatch: old=${fmt_opt_i32(warm_old.exit_code)} new=${fmt_opt_i32(warm_new.exit_code)}")
+    }
+    if !cfg.allow_nonzero && (warm_old.exit_code != .Some(0) || warm_new.exit_code != .Some(0)) {
+        parity_ok = false
+        failures.push("nonzero exit code (old=${fmt_opt_i32(warm_old.exit_code)} new=${fmt_opt_i32(warm_new.exit_code)}); pass --allow-nonzero to permit")
+    }
+    if !raw_bytes_eq(warm_old.stderr.view_of(), warm_new.stderr.view_of()) {
+        stderr_match = false
+        parity_ok = false
+        failures.push("warmup: stderr mismatch")
+    }
+    let warm_cmp: Result<(), str> = try { verify_stdout_bytes_parity(cfg, warm_old.stdout.view_of(), warm_new.stdout.view_of())?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+    if (warm_cmp) is Result.Err(msg) {
+        parity_ok = false
+        failures.push("warmup: ${msg}")
+    }
+
+    let old_samples_us: Vec<u64> = []
+    let new_samples_us: Vec<u64> = []
+    let run_order: Vec<str> = []
+    for i in 0u64..cfg.runs {
+        let iter_old: Option<Vec<u8>> = .None
+        let iter_new: Option<Vec<u8>> = .None
+        let iter_old_err: Option<Vec<u8>> = .None
+        let iter_new_err: Option<Vec<u8>> = .None
+        let first_old = (i % 2) == 0
+        for step in 0u64..2 {
+            let is_old = if step == 0 { first_old } else { !first_old }
+            let bin_label: str = if is_old { "old-bin" } else { "new-bin" }
+            run_order.push(if is_old { "A" } else { "B" })
+            let out_res: Result<transfusion.port_exec.RunRawOutput, std.sys.IoError> = if is_old {
+                try run_ratchet_bin(cfg.old_bin, cfg.args.view_of(), timeout_ns, cfg.stdin_bytes.view_of())
+            } else {
+                try run_ratchet_bin(cfg.new_bin, cfg.args.view_of(), timeout_ns, cfg.stdin_bytes.view_of())
+            }
+            let out = match out_res {
+                Result.Ok(v) => v
+                Result.Err(e) => fail transfusion.util.MsgError { msg: "failed to run ${bin_label}: ${transfusion.util.fmt_io_err(e)}" }
+            }
+            if out.timed_out {
+                failures.push("${bin_label} timed out on run ${i + 1}")
+            }
+            if out.stdout_truncated {
+                parity_ok = false
+                failures.push("${if is_old { "old-bin" } else { "new-bin" }} stdout truncated on run ${i + 1}")
+            }
+            if out.stderr_truncated {
+                stderr_match = false
+                parity_ok = false
+                failures.push("${if is_old { "old-bin" } else { "new-bin" }} stderr truncated on run ${i + 1}")
+            }
+            if (out.exit_code) is .None {
+                parity_ok = false
+                failures.push("${bin_label} terminated abnormally on run ${i + 1}")
+            }
+            if is_old {
+                if !opt_i32_eq(out.exit_code, warm_old.exit_code) {
+                    parity_ok = false
+                    failures.push("old-bin exit drift on run ${i + 1}")
+                }
+                old_samples_us.push(out.duration_us)
+                iter_old = .Some(out.stdout)
+                iter_old_err = .Some(out.stderr)
+            } else {
+                if !opt_i32_eq(out.exit_code, warm_new.exit_code) {
+                    parity_ok = false
+                    failures.push("new-bin exit drift on run ${i + 1}")
+                }
+                new_samples_us.push(out.duration_us)
+                iter_new = .Some(out.stdout)
+                iter_new_err = .Some(out.stderr)
+            }
+        }
+        match (iter_old, iter_new) {
+            (.Some(o), .Some(n)) => {
+                let cmp_res: Result<(), str> = try { verify_stdout_bytes_parity(cfg, o.view_of(), n.view_of())?; Result.Ok(()) } catch { e => Result.Err(e.msg) }
+                if (cmp_res) is Result.Err(msg) {
+                    parity_ok = false
+                    failures.push("run ${i + 1}: ${msg}")
+                }
+            }
+            _ => {}
+        }
+        match (iter_old_err, iter_new_err) {
+            (.Some(oe), .Some(ne)) => {
+                if !raw_bytes_eq(oe.view_of(), ne.view_of()) {
+                    stderr_match = false
+                    parity_ok = false
+                    failures.push("run ${i + 1}: stderr mismatch")
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let old_sorted = old_samples_us.clone()
+    let new_sorted = new_samples_us.clone()
+    let old_iqr_src = old_samples_us.clone()
+    let new_iqr_src = new_samples_us.clone()
+    let old_median_us = median(mut old_sorted)
+    let new_median_us = median(mut new_sorted)
+    let old_iqr_us = iqr(mut old_iqr_src)
+    let new_iqr_us = iqr(mut new_iqr_src)
+    let latency_delta_us = new_median_us.to_i64() - old_median_us.to_i64()
+    let latency_delta_pct = delta_pct(old_median_us.to_f64(), new_median_us.to_f64())
+    let size_delta_pct = delta_pct(old_bytes.to_f64(), new_bytes.to_f64())
+
+    let latency_ok = latency_within_budget(old_median_us, new_median_us, cfg.max_regression_pct, cfg.abs_noise_floor_us)
+    if !latency_ok {
+        let pct_budget = old_median_us.to_f64() * (cfg.max_regression_pct / 100.0)
+        let eff_budget = if pct_budget > cfg.abs_noise_floor_us.to_f64() { pct_budget } else { cfg.abs_noise_floor_us.to_f64() }
+        failures.push("latency regression +${latency_delta_us}us exceeds budget ${fmt_pct_2(eff_budget)}us (pct=${fmt_pct_2(cfg.max_regression_pct)}%, floor=${cfg.abs_noise_floor_us}us)")
+    }
+    let size_ok = match size_delta_pct {
+        .Some(pct) => {
+            if pct > cfg.max_size_growth_pct {
+                failures.push("binary size growth ${fmt_pct_2(pct)}% exceeds max ${fmt_pct_2(cfg.max_size_growth_pct)}%")
+                false
+            } else {
+                true
+            }
+        }
+        .None => {
+            failures.push("old-bin size is 0B while new-bin is non-zero")
+            false
+        }
+    }
+
+    let ok = parity_ok && latency_ok && size_ok && failures.len() == 0
+    RatchetReport {
+        ok,
+        old_bin: cfg.old_bin.clone(),
+        new_bin: cfg.new_bin.clone(),
+        runs: cfg.runs,
+        run_order,
+        old_exit_code: warm_old.exit_code,
+        new_exit_code: warm_new.exit_code,
+        parity_ok,
+        stderr_match,
+        old_bytes,
+        new_bytes,
+        size_delta_pct,
+        size_ok,
+        old_median_us,
+        new_median_us,
+        old_iqr_us,
+        new_iqr_us,
+        abs_noise_floor_us: cfg.abs_noise_floor_us,
+        latency_delta_us,
+        latency_delta_pct,
+        latency_ok,
+        old_samples_us,
+        new_samples_us,
+        failures,
+    }
+}
+
+/// Formats a concise human-readable summary of a `RatchetReport`.
+pub fn format_human(report: RatchetReport) -> str {
+    let lat = fmt_signed_pct_2(report.latency_delta_pct)
+    let sz = fmt_signed_pct_2(report.size_delta_pct)
+    let out = "ratchet: ok=${report.ok} parity=${report.parity_ok} stderr_match=${report.stderr_match} latency_delta=${lat} (${report.old_median_us}us -> ${report.new_median_us}us, iqr=${report.old_iqr_us}us/${report.new_iqr_us}us) size_delta=${sz} (${report.old_bytes}B -> ${report.new_bytes}B)\n"
+    for f in report.failures {
+        out.push("  FAIL: ${f}\n")
+    }
+    out
+}
+
+/// Encodes a `RatchetReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: RatchetReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, report.ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_bin"); transfusion.json_emit.val_str(mut b, report.old_bin); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_bin"); transfusion.json_emit.val_str(mut b, report.new_bin); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "runs"); transfusion.json_emit.val_u64(mut b, report.runs); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "run_order"); transfusion.json_emit.val_str_array(mut b, 1, report.run_order.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_exit_code"); transfusion.json_emit.val_opt_i32(mut b, report.old_exit_code); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_exit_code"); transfusion.json_emit.val_opt_i32(mut b, report.new_exit_code); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "parity_ok"); transfusion.json_emit.val_bool(mut b, report.parity_ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "stderr_match"); transfusion.json_emit.val_bool(mut b, report.stderr_match); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_bytes"); transfusion.json_emit.val_u64(mut b, report.old_bytes); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_bytes"); transfusion.json_emit.val_u64(mut b, report.new_bytes); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "size_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, report.size_delta_pct); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "size_ok"); transfusion.json_emit.val_bool(mut b, report.size_ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_median_us"); transfusion.json_emit.val_u64(mut b, report.old_median_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_median_us"); transfusion.json_emit.val_u64(mut b, report.new_median_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_iqr_us"); transfusion.json_emit.val_u64(mut b, report.old_iqr_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_iqr_us"); transfusion.json_emit.val_u64(mut b, report.new_iqr_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "abs_noise_floor_us"); transfusion.json_emit.val_u64(mut b, report.abs_noise_floor_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "latency_delta_us"); b.push_i64(report.latency_delta_us); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "latency_delta_pct"); transfusion.json_emit.val_opt_f64(mut b, report.latency_delta_pct); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "latency_ok"); transfusion.json_emit.val_bool(mut b, report.latency_ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "old_samples_us"); transfusion.json_emit.val_u64_array(mut b, 1, report.old_samples_us.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "new_samples_us"); transfusion.json_emit.val_u64_array(mut b, 1, report.new_samples_us.view_of()); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failures"); transfusion.json_emit.val_str_array(mut b, 1, report.failures.view_of()); transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

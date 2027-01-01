@@ -1,0 +1,150 @@
+namespace transfusion.json_num
+
+priv fn cmp_mag(a: str, b: str) -> Ordering {
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn add_mag(a: str, b: str) -> str {
+    let i = a.len()
+    let j = b.len()
+    let carry: u8 = 0
+    let rev: Vec<u8> = []
+    while i > 0 || j > 0 || carry > 0 {
+        let da: u8 = if i > 0 { i -= 1; a.byte(i) - 48 } else { 0 }
+        let db: u8 = if j > 0 { j -= 1; b.byte(j) - 48 } else { 0 }
+        let sum = da + db + carry
+        rev.push(48 + (sum % 10))
+        carry = sum / 10
+    }
+    rev.reverse()
+    let out = std.bytes.Bytes.from_vec(move rev)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sub_mag(a: str, b: str) -> str {
+    let i = a.len()
+    let j = b.len()
+    let borrow: i8 = 0
+    let rev: Vec<u8> = []
+    while i > 0 {
+        i -= 1
+        let da: i8 = (a.byte(i) - 48).to_i8() - borrow
+        let db: i8 = if j > 0 { j -= 1; (b.byte(j) - 48).to_i8() } else { 0 }
+        let diff = da - db
+        if diff < 0 {
+            diff += 10
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        rev.push(48 + diff.to_u8())
+    }
+    rev.reverse()
+    let out = std.bytes.Bytes.from_vec(move rev)
+    let s = std.bytes.Bytes.into_str_lossy(move out)
+    let k: u64 = 0
+    while k < s.len() && s.byte(k) == 48 {
+        k += 1
+    }
+    if k >= s.len() { "0" } else { let t: view str = s[k..s.len()]; t.to_owned() }
+}
+
+priv fn add_decimal_exp(exp_neg: bool, exp_digits: str, shift: i64) -> str {
+    let k: u64 = 0
+    while k < exp_digits.len() && exp_digits.byte(k) == 48 {
+        k += 1
+    }
+    let a = if k >= exp_digits.len() { "0" } else { let t: view str = exp_digits[k..exp_digits.len()]; t.to_owned() }
+    let a_neg = exp_neg && a != "0"
+    let b_neg = shift < 0
+    let b_abs: u64 = if shift < 0 { (0 - shift).to_u64() } else { shift.to_u64() }
+    let b = std.text.show(b_abs)
+    let res_neg = false
+    let mag = "0"
+    if a_neg == b_neg {
+        res_neg = a_neg
+        mag = add_mag(a, b)
+    } else {
+        match cmp_mag(a, b) {
+            .Greater => { res_neg = a_neg; mag = sub_mag(a, b) }
+            .Less => { res_neg = b_neg; mag = sub_mag(b, a) }
+            .Equal => { res_neg = false; mag = "0" }
+        }
+    }
+    if mag == "0" { "0" } else if res_neg { "-${mag}" } else { mag }
+}
+
+/// Normalizes any RFC 8259 number with exact arbitrary-precision exponent arithmetic.
+pub fn canonicalize_number(raw: str) -> str {
+    let neg = raw.starts_with("-")
+    let rest: view str = if neg { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    let e_pos: Option<u64> = try { .Some(rest.find("e")?) } catch { NotFound => try { .Some(rest.find("E")?) } catch { NotFound => .None } }
+    let mant: view str = if e_pos is .Some(ep) { rest[0..ep] } else { rest }
+    let exp_s: view str = if e_pos is .Some(ep) { rest[ep + 1..rest.len()] } else { "0" }
+    let dot_pos: Option<u64> = try { .Some(mant.find(".")?) } catch { NotFound => .None }
+    let int_p: view str = if dot_pos is .Some(dp) { mant[0..dp] } else { mant }
+    let frac_p: view str = if dot_pos is .Some(dp) { mant[dp + 1..mant.len()] } else { "" }
+    let combined = "${int_p}${frac_p}"
+    let lead: u64 = 0
+    while lead < combined.len() && combined.byte(lead) == 48 {
+        lead += 1
+    }
+    if lead >= combined.len() {
+        return "0"
+    }
+    let end = combined.len()
+    while end > lead && combined.byte(end - 1) == 48 {
+        end -= 1
+    }
+    let trimmed: view str = combined[lead..end]
+    let trail_zeros = (combined.len() - end).to_i64()
+    let shift = trail_zeros - frac_p.len().to_i64()
+    let exp_neg = exp_s.starts_with("-")
+    let exp_digits: view str = if exp_neg || exp_s.starts_with("+") { exp_s[1..exp_s.len()] } else { exp_s }
+    let norm_exp = add_decimal_exp(exp_neg, exp_digits.to_owned(), shift)
+    if neg { "-${trimmed}e${norm_exp}" } else { "${trimmed}e${norm_exp}" }
+}
+
+/// Parses a `canonicalize_number` string (e.g. `"0"` or `"42e1"`) into an exact `u64`.
+pub fn parse_canonical_u64(norm: str) -> Option<u64> {
+    if norm == "0" {
+        return .Some(0)
+    }
+    if norm.starts_with("-") {
+        return .None
+    }
+    let e_pos: Option<u64> = try { .Some(norm.find("e")?) } catch { NotFound => .None }
+    let .Some(ep) = e_pos else {
+        return try { .Some(std.num.parse_u64(norm)?) } catch { Malformed { .. } => .None, std.Overflow { .. } => .None }
+    }
+    let mant_v: view str = norm[0..ep]
+    let exp_v: view str = norm[ep + 1..norm.len()]
+    let exp_s = exp_v.to_owned()
+    if exp_s.starts_with("-") {
+        return .None
+    }
+    let exp: u64 = try { std.num.parse_u64(exp_s)? } catch { Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if exp > 20 {
+        return .None
+    }
+    let val: u64 = try { std.num.parse_u64(mant_v.to_owned())? } catch { Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let i: u64 = 0
+    while i < exp {
+        if val > std.u64.MAX / 10 {
+            return .None
+        }
+        val *= 10
+        i += 1
+    }
+    .Some(val)
+}

@@ -1,0 +1,837 @@
+namespace transfusion.port_loop
+
+pub const MAX_PORT_ITERS: u64 = 20
+pub const MAX_PORT_CASES: u64 = 64
+pub const MAX_CASE_ARGS: u64 = 128
+pub const MAX_TIMEOUT_SECS: u64 = 600
+const MAX_OVERALL_SECS: u64 = 1_800
+
+/// Error distinguishing CLI usage/config errors (exit 2) from runtime/gate failures (exit 1).
+pub struct PortError {
+    pub is_usage: bool,
+    pub msg: str,
+}
+
+pub struct PortOptions {
+    pub source: str,
+    pub out_dir: str,
+    pub from_lang: str,
+    pub donor_bin: Option<str>,
+    pub donor_cmd: Option<str> = .None,
+    pub build_cmd: Option<str> = .None,
+    pub stdin_file: Option<str> = .None,
+    pub case_file: Option<str>,
+    pub agent_cmd: Option<str>,
+    pub cases: Vec<transfusion.port_detect.PortCase>,
+    pub max_iters: u64,
+    pub blood: str,
+    pub pkg_name: Option<str>,
+    pub caps_csv: str,
+    pub card_svg: Option<str>,
+    pub report_file: Option<str>,
+    pub public_mode: bool,
+    pub dry_run: bool,
+    pub timeout_secs: u64,
+}
+
+/// Default flags inherited by cases parsed from `--case-file`.
+pub struct CaseDefaults {
+    pub compare_json: bool,
+    pub allow_nonzero: bool,
+    pub check_stderr: bool = true,
+    pub stdin_bytes: Vec<u8> = [],
+}
+
+priv fn ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+}
+
+priv fn rem_timeout_ns(deadline_ns: u64, per_cmd_secs: u64) -> u64 needs { std.sys.Clock } fails { PortError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail PortError { is_usage: false, msg: "overall port deadline exceeded" } }
+    let rem = deadline_ns - now
+    let cap = transfusion.util.secs_to_ns(per_cmd_secs)
+    if rem < cap { rem } else { cap }
+}
+
+priv fn trunc_fb(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    let v: view str = s[0..end]
+    "${v.to_owned()}\n... (feedback truncated)"
+}
+
+priv fn opt_i32_eq(a: Option<i32>, b: Option<i32>) -> bool {
+    match (a, b) { (.Some(x), .Some(y)) => x == y, (.None, .None) => true, _ => false }
+}
+
+priv fn j_field(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<u64> {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len { let f = tree.fields[start + i]; if f.key == key { return .Some(f.val) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_str_array(tree: transfusion.json_strict.JsonTree, idx: u64, label: str) -> Vec<str> fails { transfusion.util.MsgError } {
+    let .Array { start, len } = tree.nodes[idx] else { fail transfusion.util.MsgError { msg: "--case-file ${label} must be a string array" } }
+    if len > MAX_CASE_ARGS { fail transfusion.util.MsgError { msg: "--case-file ${label} exceeds max ${MAX_CASE_ARGS} args" } }
+    let out: Vec<str> = []
+    for j in 0u64..len {
+        let .Str { value } = tree.nodes[tree.items[start + j]] else { fail transfusion.util.MsgError { msg: "--case-file ${label} args must be strings" } }
+        if transfusion.port_exec.has_nul_byte(value) { fail transfusion.util.MsgError { msg: "--case-file ${label} arg contains NUL byte" } }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn parse_case_env(tree: transfusion.json_strict.JsonTree, idx: u64, label: str) -> Vec<str> fails { transfusion.util.MsgError } {
+    let out: Vec<str> = []
+    match tree.nodes[idx] {
+        .Array { start, len } => {
+            if len > MAX_CASE_ARGS { fail transfusion.util.MsgError { msg: "--case-file ${label} 'env' exceeds max ${MAX_CASE_ARGS} entries" } }
+            for j in 0u64..len {
+                let .Str { value } = tree.nodes[tree.items[start + j]] else { fail transfusion.util.MsgError { msg: "--case-file ${label} 'env' array entries must be strings" } }
+                let _ = transfusion.port_exec.validate_env_entry(value)?
+                out.push(value.clone())
+            }
+        }
+        .Object { start, len } => {
+            if len > MAX_CASE_ARGS { fail transfusion.util.MsgError { msg: "--case-file ${label} 'env' exceeds max ${MAX_CASE_ARGS} entries" } }
+            for j in 0u64..len {
+                let f = tree.fields[start + j]
+                let .Str { value } = tree.nodes[f.val] else { fail transfusion.util.MsgError { msg: "--case-file ${label} 'env.${f.key}' value must be a string" } }
+                let pair = "${f.key}=${value}"
+                let _ = transfusion.port_exec.validate_env_entry(pair)?
+                out.push(pair)
+            }
+        }
+        _ => fail transfusion.util.MsgError { msg: "--case-file ${label} 'env' must be an array of KEY=VALUE strings or a string map" }
+    }
+    out
+}
+
+priv fn read_case_stdin_file(case_file_path: str, rel_path: str, label: str) -> (Vec<u8>, str) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if rel_path.trim().is_empty() || transfusion.port_exec.has_nul_byte(rel_path) {
+        fail transfusion.util.MsgError { msg: "--case-file ${label} 'stdin_file' must be a valid non-empty relative path" }
+    }
+    if rel_path.starts_with("/") || rel_path.contains("\\") {
+        fail transfusion.util.MsgError { msg: "--case-file ${label} 'stdin_file' must be a relative path confined to the case-file directory" }
+    }
+    let segs = rel_path.split("/")
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail transfusion.util.MsgError { msg: "--case-file ${label} 'stdin_file' contains forbidden path segment '${seg}'" }
+        }
+    }
+    let base_dir = transfusion.util.path_parent_or_dot(case_file_path)
+    let case_dir_canon = try { std.sys.Fs.resolve(base_dir)? } catch {
+        e => fail transfusion.util.MsgError { msg: "--case-file ${label} failed to resolve case directory: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let flavor = std.path.host_flavor()
+    let cur = case_dir_canon.clone()
+    for seg in segs {
+        cur = std.path.join(cur, seg)
+        let st = try { std.sys.Fs.stat(cur)? } catch {
+            e => fail transfusion.util.MsgError { msg: "--case-file ${label} failed to stat stdin_file component '${rel_path}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if st.kind == .Symlink {
+            fail transfusion.util.MsgError { msg: "--case-file ${label} refuses symlink in stdin_file path '${rel_path}'" }
+        }
+        let canon = try { std.sys.Fs.resolve(cur)? } catch {
+            e => fail transfusion.util.MsgError { msg: "--case-file ${label} failed to resolve stdin_file '${rel_path}': ${transfusion.util.fmt_io_err(e)}" }
+        }
+        if !std.path.is_under_in(flavor, canon, case_dir_canon) {
+            fail transfusion.util.MsgError { msg: "--case-file ${label} stdin_file '${rel_path}' escapes case-file directory" }
+        }
+    }
+    let final_canon = try { std.sys.Fs.resolve(cur)? } catch {
+        e => fail transfusion.util.MsgError { msg: "--case-file ${label} failed to resolve stdin_file '${rel_path}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if !std.path.is_under_in(flavor, final_canon, case_dir_canon) {
+        fail transfusion.util.MsgError { msg: "--case-file ${label} stdin_file '${rel_path}' escapes case-file directory" }
+    }
+    let rd = try { std.sys.Fs.read_regular_bounded_nofollow(final_canon, transfusion.util.MAX_CAPTURE_BYTES)? } catch {
+        e => fail transfusion.util.MsgError { msg: "--case-file ${label} failed to read stdin_file '${rel_path}': ${transfusion.util.fmt_io_err(e)}" }
+    }
+    (std.bytes.Bytes.into_vec(move rd), final_canon)
+}
+
+/// Strictly parses a `--case-file <json>` array, rejecting unknown keys, NUL bytes, and limit overflows.
+pub fn parse_case_file(path: str, defaults: CaseDefaults) -> Vec<transfusion.port_detect.PortCase> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let raw = transfusion.util.read_regular_text_nofollow(path) ?? ""
+    if raw.is_empty() { fail transfusion.util.MsgError { msg: "failed to read --case-file '${path}' (empty, missing, or non-regular)" } }
+    let tree = try { transfusion.json_strict.parse_strict_json(raw)? } catch { e => fail transfusion.util.MsgError { msg: "invalid --case-file JSON: ${e.msg}" } }
+    let .Array { start, len } = tree.nodes[tree.root] else { fail transfusion.util.MsgError { msg: "--case-file root must be a JSON array" } }
+    if len == 0 || len > MAX_PORT_CASES { fail transfusion.util.MsgError { msg: "--case-file must contain 1..=${MAX_PORT_CASES} test cases" } }
+    let out: Vec<transfusion.port_detect.PortCase> = []
+    for k in 0u64..len {
+        let idx = tree.items[start + k]
+        match tree.nodes[idx] {
+            .Array { .. } => {
+                let argv = parse_str_array(tree, idx, "case ${k + 1}")?
+                out.push(transfusion.port_detect.PortCase {
+                    name: "case-${k + 1}", args: argv, compare_json: defaults.compare_json,
+                    allow_nonzero: defaults.allow_nonzero, stdin_bytes: defaults.stdin_bytes.clone(),
+                    env_vars: [], check_stderr: defaults.check_stderr,
+                })
+            }
+            .Object { start: os, len: ol } => {
+                for fi in 0u64..ol {
+                    let fk = tree.fields[os + fi].key
+                    if fk != "name" && fk != "args" && fk != "compare_json" && fk != "allow_nonzero"
+                        && fk != "stdin" && fk != "stdin_file" && fk != "env" && fk != "check_stderr"
+                    {
+                        fail transfusion.util.MsgError { msg: "--case-file case ${k + 1} has unknown key '${fk}'" }
+                    }
+                }
+                let name = "case-${k + 1}"
+                if (j_field(tree, idx, "name")) is .Some(ni) {
+                    let .Str { value } = tree.nodes[ni] else { fail transfusion.util.MsgError { msg: "--case-file case ${k + 1} 'name' must be a string" } }
+                    name = value.clone()
+                }
+                let .Some(ai_arr) = j_field(tree, idx, "args") else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' missing 'args' array" } }
+                let argv = parse_str_array(tree, ai_arr, "case '${name}'")?
+                let cj = defaults.compare_json
+                if (j_field(tree, idx, "compare_json")) is .Some(ci) {
+                    let .Bool { value } = tree.nodes[ci] else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' 'compare_json' must be bool" } }
+                    cj = value
+                }
+                let anz = defaults.allow_nonzero
+                if (j_field(tree, idx, "allow_nonzero")) is .Some(zi) {
+                    let .Bool { value } = tree.nodes[zi] else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' 'allow_nonzero' must be bool" } }
+                    anz = value
+                }
+                let cse = defaults.check_stderr
+                if (j_field(tree, idx, "check_stderr")) is .Some(si) {
+                    let .Bool { value } = tree.nodes[si] else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' 'check_stderr' must be bool" } }
+                    cse = value
+                }
+                let has_inline_stdin = (j_field(tree, idx, "stdin")) is .Some(_)
+                let has_file_stdin = (j_field(tree, idx, "stdin_file")) is .Some(_)
+                if has_inline_stdin && has_file_stdin {
+                    fail transfusion.util.MsgError { msg: "--case-file case '${name}' must not specify both 'stdin' and 'stdin_file'" }
+                }
+                let stdin_file_path: Option<str> = .None
+                let stdin_b: Vec<u8> = if (j_field(tree, idx, "stdin")) is .Some(st_i) {
+                    let .Str { value } = tree.nodes[st_i] else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' 'stdin' must be a string" } }
+                    std.bytes.of_str(value)
+                } else if (j_field(tree, idx, "stdin_file")) is .Some(sf_i) {
+                    let .Str { value } = tree.nodes[sf_i] else { fail transfusion.util.MsgError { msg: "--case-file case '${name}' 'stdin_file' must be a string" } }
+                    let (sb, sf_canon) = read_case_stdin_file(path, value, "case '${name}'")?
+                    stdin_file_path = .Some(sf_canon)
+                    sb
+                } else {
+                    defaults.stdin_bytes.clone()
+                }
+                let env_v: Vec<str> = if (j_field(tree, idx, "env")) is .Some(ei) {
+                    parse_case_env(tree, ei, "case '${name}'")?
+                } else {
+                    []
+                }
+                out.push(transfusion.port_detect.PortCase {
+                    name, args: argv, compare_json: cj, allow_nonzero: anz,
+                    stdin_bytes: stdin_b, stdin_file_path, env_vars: env_v, check_stderr: cse,
+                })
+            }
+            _ => fail transfusion.util.MsgError { msg: "--case-file entry ${k + 1} must be an object or string array" }
+        }
+    }
+    out
+}
+
+priv struct GateOutcome {
+    passed: bool,
+    caps_verified: bool,
+    check_ok: Option<bool>,
+    lint_ok: Option<bool>,
+    lint_errors: u64,
+    lint_warnings: u64,
+    tests_ok: Option<bool>,
+    build_ok: Option<bool>,
+    parity_ok: Option<bool>,
+    exact_bytes_match: bool,
+    stderr_match: Option<bool>,
+    blood_bytes: Option<u64>,
+    size_delta_pct: Option<f64>,
+    donor_median_us: Option<u64>,
+    blood_median_us: Option<u64>,
+    latency_delta_pct: Option<f64>,
+    speedup_x: Option<f64>,
+    cases_passed: u64,
+    verified_bin_bytes: Option<std.bytes.Bytes>,
+    feedback: str,
+}
+
+priv fn empty_outcome(feedback: str) -> GateOutcome {
+    GateOutcome {
+        passed: false, caps_verified: false, check_ok: .None, lint_ok: .None, lint_errors: 0, lint_warnings: 0,
+        tests_ok: .None, build_ok: .None, parity_ok: .None, exact_bytes_match: false, stderr_match: .None,
+        blood_bytes: .None, size_delta_pct: .None, donor_median_us: .None, blood_median_us: .None,
+        latency_delta_pct: .None, speedup_x: .None, cases_passed: 0, verified_bin_bytes: .None, feedback: feedback.clone(),
+    }
+}
+
+priv struct VerifyCtx {
+    out_canon: str,
+    snap_dir: str,
+    scratch_path: str,
+    run_tmp_dir: str,
+    pkg_name: str,
+    caps: Vec<str>,
+    toolchain: str,
+    blood: str,
+    db_path: str,
+    donor_exec: transfusion.port_detect.DonorExec,
+    donor_bytes: u64,
+    tmp_blood_bin: str,
+    timeout_secs: u64,
+    deadline_ns: u64,
+}
+
+pub fn evaluate_test_json(stdout: str, stderr: str, exit_code: Option<i32>) -> Result<u64, str> {
+    let lines: Vec<str> = []
+    for l in stdout.lines() { let t = l.trim(); if !t.is_empty() { lines.push(t) } }
+    if lines.len() != 1 || !lines[0].starts_with("{") {
+        let diag = trunc_fb("${stderr}\n${stdout}".trim(), 4_096)
+        return .Err("invalid blood test JSON output:\n${diag}")
+    }
+    let jr: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(lines[0])
+    let Result.Ok(tree) = jr else { return .Err("malformed blood test JSON output") }
+    let .Object { start, len } = tree.nodes[tree.root] else { return .Err("blood test JSON root is not an object") }
+    let ok_flag: Option<bool> = .None
+    let passed: Option<u64> = .None
+    let failed: Option<u64> = .None
+    let refused: Option<u64> = .None
+    let jexit: Option<u64> = .None
+    for i in 0u64..len {
+        let f = tree.fields[start + i]
+        match f.key {
+            "ok" => {
+                if (tree.nodes[f.val]) is .Bool { value } { ok_flag = .Some(value) } else { return .Err("blood test JSON 'ok' must be bool") }
+            }
+            "passed" => {
+                if (tree.nodes[f.val]) is .Number { norm } {
+                    let .Some(v) = transfusion.json_num.parse_canonical_u64(norm) else { return .Err("blood test JSON 'passed' must be an unsigned integer") }
+                    passed = .Some(v)
+                } else { return .Err("blood test JSON 'passed' must be an unsigned integer") }
+            }
+            "failed" => {
+                if (tree.nodes[f.val]) is .Number { norm } {
+                    let .Some(v) = transfusion.json_num.parse_canonical_u64(norm) else { return .Err("blood test JSON 'failed' must be an unsigned integer") }
+                    failed = .Some(v)
+                } else { return .Err("blood test JSON 'failed' must be an unsigned integer") }
+            }
+            "refused" => {
+                if (tree.nodes[f.val]) is .Number { norm } {
+                    let .Some(v) = transfusion.json_num.parse_canonical_u64(norm) else { return .Err("blood test JSON 'refused' must be an unsigned integer") }
+                    refused = .Some(v)
+                } else { return .Err("blood test JSON 'refused' must be an unsigned integer") }
+            }
+            "exit_code" => {
+                if (tree.nodes[f.val]) is .Number { norm } {
+                    let .Some(v) = transfusion.json_num.parse_canonical_u64(norm) else { return .Err("blood test JSON 'exit_code' must be an unsigned integer") }
+                    jexit = .Some(v)
+                } else { return .Err("blood test JSON 'exit_code' must be an unsigned integer") }
+            }
+            _ => {}
+        }
+    }
+    let (.Some(ok_v), .Some(p_v), .Some(f_v), .Some(r_v), .Some(ex_v)) = (ok_flag, passed, failed, refused, jexit) else {
+        return .Err("incomplete blood test JSON summary (requires ok, exit_code, passed, failed, refused)")
+    }
+    if exit_code == .Some(0) && ok_v && ex_v == 0 && p_v >= 1 && f_v == 0 && r_v == 0 {
+        return .Ok(p_v)
+    }
+    if p_v == 0 && f_v == 0 && r_v == 0 && (exit_code == .Some(2) || exit_code == .Some(0)) {
+        return .Err("0 tests executed; add at least one `test \"...\" { ... }` block")
+    }
+    let diag = trunc_fb("${stderr}\n${stdout}".trim(), 4_096)
+    .Err("test failure (passed=${p_v}, failed=${f_v}, refused=${r_v}):\n${diag}")
+}
+
+priv fn median_u64(vals: [u64]) -> u64 {
+    if vals.len() == 0 { return 0 }
+    let s: Vec<u64> = []
+    for v in vals { s.push(v) }
+    for i in 1u64..s.len() {
+        let k = s[i]
+        let j = i
+        while j > 0 && s[j - 1] > k {
+            s[j] = s[j - 1]
+            j -= 1
+        }
+        s[j] = k
+    }
+    let mid = s.len() / 2
+    if s.len() % 2 == 1 { s[mid] } else { (s[mid - 1] + s[mid]) / 2 }
+}
+
+priv struct AbbaCaseResult {
+    ok: bool,
+    stderr_ok: bool,
+    exact_ok: bool,
+    donor_median_us: u64,
+    blood_median_us: u64,
+    feedback: str,
+}
+
+priv fn run_port_abba_case(
+    ctx: VerifyCtx,
+    gold: transfusion.port_detect.CaseBaseline,
+    built_bytes: [u8],
+    case_idx: u64,
+    min_env: [str],
+) -> AbbaCaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let exact_all = true
+    let stderr_all = true
+    let donor_us: Vec<u64> = []
+    let blood_us: Vec<u64> = []
+    let donor_exec = ctx.donor_exec
+    let donor_full_args = transfusion.port_detect.combine_donor_argv(donor_exec.prefix_args.view_of(), gold.args.view_of())
+    let case_env = match (try transfusion.port_exec.merge_envp(min_env, gold.env_vars.view_of())) {
+        Result.Ok(e) => e
+        Result.Err(err) => return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] invalid case env: ${err.msg}" }
+    }
+    let scratch_path = ctx.scratch_path
+    let sample_seq: u64 = 0
+    // Warmup both donor and blood against the original immutable golden contract.
+    for is_blood in [false, true] {
+        let label = if is_blood { "blood" } else { "donor" }
+        let rr: Result<transfusion.port_exec.RunRawOutput, std.sys.IoError> = if is_blood {
+            sample_seq += 1
+            let cand_bin = std.path.join(scratch_path, "cand-c${case_idx}-r${sample_seq}")
+            let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(cand_bin, built_bytes, .Some(320u32))
+            if (wr) is Result.Err(_) {
+                return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] failed to materialize immutable blood binary for warmup" }
+            }
+            let w_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) {
+                Result.Ok(v) => v
+                Result.Err(e) => {
+                    let rm_e: Result<(), std.sys.IoError> = try std.sys.Fs.remove(cand_bin)
+                    match rm_e { Result.Ok(_) => {}, Result.Err(_) => {} }
+                    return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${e.msg}" }
+                }
+            }
+            let r = try transfusion.port_exec.run_command_raw_env_stdin(cand_bin, gold.args.view_of(), "", w_tmo, case_env.view_of(), transfusion.util.MAX_CAPTURE_BYTES, gold.stdin_bytes.view_of())
+            let rm_r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(cand_bin)
+            match rm_r { Result.Ok(_) => {}, Result.Err(_) => {} }
+            r
+        } else {
+            let w_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) {
+                Result.Ok(v) => v
+                Result.Err(e) => return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${e.msg}" }
+            }
+            try transfusion.port_exec.run_command_raw_env_stdin(donor_exec.program, donor_full_args.view_of(), donor_exec.cwd, w_tmo, case_env.view_of(), transfusion.util.MAX_CAPTURE_BYTES, gold.stdin_bytes.view_of())
+        }
+        let Result.Ok(run) = rr else {
+            return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] failed to spawn ${label} warmup for '${gold.name}'" }
+        }
+        let (ok_c, se_c, ex_c, diff_msg) = compare_against_golden(gold, run)
+        if !se_c { stderr_all = false }
+        if !ex_c { exact_all = false }
+        if !ok_c {
+            return AbbaCaseResult { ok: false, stderr_ok: stderr_all, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${label} warmup golden mismatch:\n${diff_msg}" }
+        }
+    }
+    // Interleaved ABBA timed samples (5 rounds), launching each blood sample from a fresh copy of `built_bytes`.
+    for round in 0u64..5u64 {
+        let order: Vec<bool> = if round % 2 == 0 { [false, true] } else { [true, false] }
+        for is_blood in order {
+            let label = if is_blood { "blood" } else { "donor" }
+            let rr: Result<transfusion.port_exec.RunRawOutput, std.sys.IoError> = if is_blood {
+                sample_seq += 1
+                let cand_bin = std.path.join(scratch_path, "cand-c${case_idx}-r${sample_seq}")
+                let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(cand_bin, built_bytes, .Some(320u32))
+                if (wr) is Result.Err(_) {
+                    return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] failed to materialize immutable blood binary for sample ${round + 1}" }
+                }
+                let s_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) {
+                    Result.Ok(v) => v
+                    Result.Err(e) => {
+                        let rm_e: Result<(), std.sys.IoError> = try std.sys.Fs.remove(cand_bin)
+                        match rm_e { Result.Ok(_) => {}, Result.Err(_) => {} }
+                        return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${e.msg}" }
+                    }
+                }
+                let r = try transfusion.port_exec.run_command_raw_env_stdin(cand_bin, gold.args.view_of(), "", s_tmo, case_env.view_of(), transfusion.util.MAX_CAPTURE_BYTES, gold.stdin_bytes.view_of())
+                let rm_r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(cand_bin)
+                match rm_r { Result.Ok(_) => {}, Result.Err(_) => {} }
+                r
+            } else {
+                let s_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) {
+                    Result.Ok(v) => v
+                    Result.Err(e) => return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${e.msg}" }
+                }
+                try transfusion.port_exec.run_command_raw_env_stdin(donor_exec.program, donor_full_args.view_of(), donor_exec.cwd, s_tmo, case_env.view_of(), transfusion.util.MAX_CAPTURE_BYTES, gold.stdin_bytes.view_of())
+            }
+            let Result.Ok(run) = rr else {
+                return AbbaCaseResult { ok: false, stderr_ok: false, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] failed to spawn ${label} sample ${round + 1} for '${gold.name}'" }
+            }
+            let dur = run.duration_us
+            let (ok_c, se_c, ex_c, diff_msg) = compare_against_golden(gold, run)
+            if !se_c { stderr_all = false }
+            if !ex_c { exact_all = false }
+            if !ok_c {
+                return AbbaCaseResult { ok: false, stderr_ok: stderr_all, exact_ok: false, donor_median_us: 0, blood_median_us: 0, feedback: "[ratchet] ${label} sample ${round + 1} golden mismatch:\n${diff_msg}" }
+            }
+            if is_blood { blood_us.push(dur) } else { donor_us.push(dur) }
+        }
+    }
+    AbbaCaseResult {
+        ok: true,
+        stderr_ok: stderr_all,
+        exact_ok: exact_all,
+        donor_median_us: median_u64(donor_us.view_of()),
+        blood_median_us: median_u64(blood_us.view_of()),
+        feedback: "",
+    }
+}
+
+priv fn compare_against_golden(
+    gold: transfusion.port_detect.CaseBaseline,
+    cand: transfusion.port_exec.RunRawOutput,
+) -> (bool, bool, bool, str) {
+    if cand.timed_out { return (false, false, false, "case '${gold.name}': blood binary timed out") }
+    if cand.stdout_truncated || cand.stderr_truncated { return (false, false, false, "case '${gold.name}': blood binary output truncated") }
+    let exit_ok = opt_i32_eq(gold.exit_code, cand.exit_code) && (cand.exit_code) is .Some(_)
+    let stderr_ok = transfusion.port_exec.bytes_eq(gold.stderr_raw.view_of(), cand.stderr.view_of())
+    let stderr_required_ok = if gold.check_stderr { stderr_ok } else { true }
+    let exact_ok = transfusion.port_exec.bytes_eq(gold.stdout_raw.view_of(), cand.stdout.view_of())
+    let stdout_ok = exact_ok
+    let reason = ""
+    if gold.compare_json {
+        let .Some(g_txt) = transfusion.port_exec.strict_utf8_bytes(gold.stdout_raw.view_of()) else { return (false, stderr_ok, false, "case '${gold.name}': golden stdout not valid UTF-8") }
+        let .Some(c_txt) = transfusion.port_exec.strict_utf8_bytes(cand.stdout.view_of()) else { return (false, stderr_ok, false, "case '${gold.name}': blood stdout is not valid UTF-8") }
+        let gt_r: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(g_txt)
+        let ct_r: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(c_txt)
+        match (gt_r, ct_r) {
+            (Result.Ok(gt), Result.Ok(ct)) => { stdout_ok = transfusion.json_strict.canonical_eq(gt, ct); if !stdout_ok { reason = "canonical JSON mismatch" } }
+            _ => { stdout_ok = false; reason = "blood stdout is invalid JSON" }
+        }
+    } else if !stdout_ok { reason = "stdout byte mismatch" }
+    if exit_ok && stderr_required_ok && stdout_ok { return (true, stderr_ok, exact_ok, "") }
+    if reason.is_empty() && !stderr_required_ok { reason = "stderr byte mismatch" }
+    let g_ex = match gold.exit_code { .Some(v) => "${v}", .None => "signal" }
+    let c_ex = match cand.exit_code { .Some(v) => "${v}", .None => "signal" }
+    let msg = "case '${gold.name}': ${if reason.is_empty() { "parity mismatch" } else { reason }}\n  expected exit=${g_ex} stdout=${gold.stdout_preview}\n  actual   exit=${c_ex} stdout=${transfusion.port_exec.lossy_preview(cand.stdout.view_of(), 512)}"
+    if !stderr_ok { msg.push("\n  expected stderr=${gold.stderr_preview}\n  actual   stderr=${transfusion.port_exec.lossy_preview(cand.stderr.view_of(), 256)}") }
+    (false, stderr_ok, false, msg)
+}
+
+priv fn run_one_verify_pass(ctx: VerifyCtx, baselines: [transfusion.port_detect.CaseBaseline]) -> GateOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let snap_vis: u64 = 0
+    let snap_r: Result<(), transfusion.util.MsgError> = try transfusion.port_exec.copy_dir_snapshot(ctx.out_canon, ctx.snap_dir, 0, mut snap_vis, .BloodOnly)
+    if (snap_r) is Result.Err(e) { let o = empty_outcome("[snapshot] rejected: ${e.msg}"); o.check_ok = .Some(false); return o }
+    let cap_chk: Result<(), transfusion.util.MsgError> = try transfusion.port_brief.check_manifest_caps(ctx.snap_dir, ctx.pkg_name, ctx.caps.view_of(), ctx.toolchain)
+    if (cap_chk) is Result.Err(e) {
+        let o = empty_outcome("[caps] rejected: ${e.msg}\nRestore package.blood caps to ${transfusion.port_brief.format_caps_list(ctx.caps.view_of())} with zero deps/grants/FFI/Net.")
+        o.check_ok = .Some(false); return o
+    }
+    let chk_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) { Result.Ok(v) => v, Result.Err(e) => { let o = empty_outcome("[timeout] ${e.msg}"); o.caps_verified = true; return o } }
+    let cargs: Vec<str> = ["check", "--all-errors", "--db", ctx.db_path.clone()]
+    let cres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_mode(ctx.blood, cargs.view_of(), ctx.snap_dir, chk_tmo, true)
+    let Result.Ok(cout) = cres else { let o = empty_outcome("[check] failed to spawn blood compiler"); o.caps_verified = true; o.check_ok = .Some(false); return o }
+    if cout.timed_out || cout.exit_code != .Some(0) {
+        let o = empty_outcome("[check] failed:\n${trunc_fb("${cout.stderr}\n${cout.stdout}".trim(), 8_192)}"); o.caps_verified = true; o.check_ok = .Some(false); return o
+    }
+    let lint_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) { Result.Ok(v) => v, Result.Err(e) => { let o = empty_outcome("[timeout] ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); return o } }
+    let largs: Vec<str> = ["lint", "--db", ctx.db_path.clone(), "--format=json"]
+    let lres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_mode(ctx.blood, largs.view_of(), ctx.snap_dir, lint_tmo, true)
+    let Result.Ok(lout) = lres else { let o = empty_outcome("[lint] failed to spawn blood lint"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(false); o.lint_errors = 1; return o }
+    let (lok, le, lw, lmsg) = transfusion.up.evaluate_lint_output(
+        transfusion.up.LintRunMeta { exit_code: lout.exit_code, timed_out: lout.timed_out, truncated: lout.stdout_truncated || lout.stderr_truncated }, lout.stdout, lout.stderr,
+    )
+    if !lok || le > 0 || lw > 0 {
+        let detail = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) {
+            Result.Ok(h_tmo) => {
+                let h_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_mode(ctx.blood, ["lint", "--db", ctx.db_path.clone()], ctx.snap_dir, h_tmo, true)
+                match h_res { Result.Ok(ho) => trunc_fb("${ho.stderr}\n${ho.stdout}".trim(), 6_144), Result.Err(_) => trunc_fb("${lout.stdout}\n${lout.stderr}".trim(), 6_144) }
+            }
+            Result.Err(_) => trunc_fb("${lout.stdout}\n${lout.stderr}".trim(), 6_144)
+        }
+        let o = empty_outcome("[lint] must achieve 0 errors and 0 warnings (${lmsg}):\n${detail}")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(false); o.lint_errors = le; o.lint_warnings = lw; return o
+    }
+    let pre_test_digest = match (try transfusion.port_exec.hash_tree_blake3(ctx.snap_dir)) {
+        Result.Ok(d) => d
+        Result.Err(e) => { let o = empty_outcome("[snapshot] digest failed: ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); return o }
+    }
+    let test_snap_dir = std.path.join(ctx.scratch_path, "test-snap")
+    let test_vis: u64 = 0
+    if (try transfusion.port_exec.copy_dir_snapshot(ctx.snap_dir, test_snap_dir, 0, mut test_vis, .BloodOnly)) is Result.Err(e) {
+        let o = empty_outcome("[test] failed to isolate disposable test tree: ${e.msg}")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(false); return o
+    }
+    let test_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) { Result.Ok(v) => v, Result.Err(e) => { let o = empty_outcome("[timeout] ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); return o } }
+    let test_db_path = std.path.join(ctx.scratch_path, "test-db")
+    let targs: Vec<str> = ["test", "--db", test_db_path, "--format=json"]
+    let tres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_mode(ctx.blood, targs.view_of(), test_snap_dir, test_tmo, true)
+    let Result.Ok(tout) = tres else { let o = empty_outcome("[test] failed to spawn blood test"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(false); return o }
+    if tout.timed_out || tout.stdout_truncated || tout.stderr_truncated {
+        let o = empty_outcome("[test] timed out or output truncated"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(false); return o
+    }
+    if (evaluate_test_json(tout.stdout, tout.stderr, tout.exit_code)) is Result.Err(tmsg) {
+        let o = empty_outcome("[test] ${tmsg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(false); return o
+    }
+    let pre_build_digest = match (try transfusion.port_exec.hash_tree_blake3(ctx.snap_dir)) {
+        Result.Ok(d) => d
+        Result.Err(e) => { let o = empty_outcome("[build] snapshot integrity check failed: ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o }
+    }
+    if pre_build_digest != pre_test_digest {
+        let o = empty_outcome("[build] validated snapshot mutated before build; refusing publication")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o
+    }
+    let build_tmo = match (try rem_timeout_ns(ctx.deadline_ns, ctx.timeout_secs)) { Result.Ok(v) => v, Result.Err(e) => { let o = empty_outcome("[timeout] ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); return o } }
+    let bargs: Vec<str> = ["build", "--release", "--db", ctx.db_path.clone(), "-o", ctx.tmp_blood_bin.clone()]
+    let bres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_mode(ctx.blood, bargs.view_of(), ctx.snap_dir, build_tmo, true)
+    let Result.Ok(bout) = bres else { let o = empty_outcome("[build] failed to spawn blood build"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o }
+    if bout.timed_out || bout.exit_code != .Some(0) {
+        let o = empty_outcome("[build] failed:\n${trunc_fb("${bout.stderr}\n${bout.stdout}".trim(), 6_144)}")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o
+    }
+    let post_build_digest = match (try transfusion.port_exec.hash_tree_blake3(ctx.snap_dir)) {
+        Result.Ok(d) => d
+        Result.Err(e) => { let o = empty_outcome("[build] post-build snapshot verification failed: ${e.msg}"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o }
+    }
+    if post_build_digest != pre_test_digest {
+        let o = empty_outcome("[build] validated snapshot mutated during build; refusing publication")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o
+    }
+    let bst: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(ctx.tmp_blood_bin)
+    let Result.Ok(bs) = bst else { let o = empty_outcome("[build] output binary missing"); o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o }
+    if bs.kind != .File || bs.len == 0 || bs.len > transfusion.port_exec.MAX_PERSIST_BIN_BYTES {
+        let o = empty_outcome("[build] output binary empty, non-regular, or exceeds publication size limit")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o
+    }
+    let built_bytes_r: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(ctx.tmp_blood_bin, transfusion.port_exec.MAX_PERSIST_BIN_BYTES)
+    let Result.Ok(built_bytes) = built_bytes_r else {
+        let o = empty_outcome("[build] failed to capture verified binary bytes")
+        o.caps_verified = true; o.check_ok = .Some(true); o.lint_ok = .Some(true); o.tests_ok = .Some(true); o.build_ok = .Some(false); return o
+    }
+    let built_hash = std.enc.hex_32(std.hash.blake3(built_bytes.view_of()))
+    let out = empty_outcome("")
+    out.caps_verified = true; out.check_ok = .Some(true); out.lint_ok = .Some(true); out.tests_ok = .Some(true); out.build_ok = .Some(true)
+    out.exact_bytes_match = true; out.stderr_match = .Some(true)
+    out.blood_bytes = .Some(built_bytes.len())
+    if ctx.donor_bytes > 0 {
+        out.size_delta_pct = .Some(((built_bytes.len().to_f64() - ctx.donor_bytes.to_f64()) / ctx.donor_bytes.to_f64()) * 100.0)
+    }
+    let min_env = transfusion.port_exec.build_minimal_envp(ctx.run_tmp_dir)
+    for ci in 0u64..baselines.len() {
+        let gold = baselines[ci]
+        let ab = run_port_abba_case(ctx, gold, built_bytes.view_of(), ci, min_env.view_of())
+        if !ab.stderr_ok { out.stderr_match = .Some(false) }
+        if !ab.exact_ok { out.exact_bytes_match = false }
+        if !ab.ok {
+            out.parity_ok = .Some(false); out.exact_bytes_match = false; out.feedback = ab.feedback
+            return out
+        }
+        if ci == 0 {
+            out.donor_median_us = .Some(ab.donor_median_us)
+            out.blood_median_us = .Some(ab.blood_median_us)
+            if ab.donor_median_us > 0 {
+                out.latency_delta_pct = .Some(((ab.blood_median_us.to_f64() - ab.donor_median_us.to_f64()) / ab.donor_median_us.to_f64()) * 100.0)
+            }
+            if ab.blood_median_us > 0 {
+                out.speedup_x = .Some(ab.donor_median_us.to_f64() / ab.blood_median_us.to_f64())
+            }
+        }
+        out.cases_passed += 1
+    }
+    let post_bin_r: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(ctx.tmp_blood_bin, transfusion.port_exec.MAX_PERSIST_BIN_BYTES)
+    let Result.Ok(post_bin) = post_bin_r else {
+        out.parity_ok = .Some(false); out.exact_bytes_match = false
+        out.feedback = "[ratchet] candidate executable disappeared or became unreadable during parity verification"
+        return out
+    }
+    if std.enc.hex_32(std.hash.blake3(post_bin.view_of())) != built_hash {
+        out.parity_ok = .Some(false); out.exact_bytes_match = false
+        out.feedback = "[ratchet] candidate executable was mutated during parity verification; refusing publication"
+        return out
+    }
+    out.verified_bin_bytes = .Some(built_bytes)
+    out.passed = true; out.parity_ok = .Some(true)
+    out
+}
+
+priv fn validate_cases(cases: [transfusion.port_detect.PortCase]) fails { PortError } {
+    if cases.len() > MAX_PORT_CASES { fail PortError { is_usage: true, msg: "exceeded maximum ${MAX_PORT_CASES} cases" } }
+    for c in cases {
+        if c.args.len() > MAX_CASE_ARGS { fail PortError { is_usage: true, msg: "case '${c.name}' exceeds maximum ${MAX_CASE_ARGS} args" } }
+        for a in c.args { if transfusion.port_exec.has_nul_byte(a) { fail PortError { is_usage: true, msg: "case '${c.name}' arg contains NUL byte" } } }
+        for ev in c.env_vars {
+            let vr: Result<(str, str), transfusion.util.MsgError> = try transfusion.port_exec.validate_env_entry(ev)
+            if (vr) is Result.Err(e) { fail PortError { is_usage: true, msg: "case '${c.name}' ${e.msg}" } }
+        }
+    }
+}
+
+/// Runs the end-to-end closed-loop cross-language `transfusion port` pipeline.
+pub fn run_port(opts: PortOptions) -> transfusion.port_report.PortReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PortError } {
+    let t0 = std.sys.Clock.now()
+    if opts.max_iters == 0 || opts.max_iters > MAX_PORT_ITERS { fail PortError { is_usage: true, msg: "--max-iters must be in 1..=${MAX_PORT_ITERS}" } }
+    if opts.timeout_secs == 0 || opts.timeout_secs > MAX_TIMEOUT_SECS { fail PortError { is_usage: true, msg: "--timeout-secs must be in 1..=${MAX_TIMEOUT_SECS}" } }
+    let caps = try { transfusion.port_brief.parse_caps(opts.caps_csv)? } catch { e => fail PortError { is_usage: true, msg: e.msg } }
+    let eff_cases: Vec<transfusion.port_detect.PortCase> = if opts.cases.len() == 0 { [transfusion.port_detect.PortCase { name: "default", args: [], compare_json: false, allow_nonzero: false }] } else { opts.cases.clone() }
+    validate_cases(eff_cases.view_of())?
+    let loop_iters: u64 = if opts.dry_run { 0 } else if (opts.agent_cmd) is .Some(_) { opts.max_iters } else { 1 }
+    let budget_s = opts.timeout_secs * (if loop_iters == 0 { 1 } else { loop_iters })
+    let deadline_ns = t0 + transfusion.util.secs_to_ns(if budget_s > MAX_OVERALL_SECS { MAX_OVERALL_SECS } else { budget_s })
+    let probe_tmo = rem_timeout_ns(deadline_ns, opts.timeout_secs)?
+    let (blood_bin, toolchain) = try { transfusion.port_exec.verify_blood_compiler(opts.blood, probe_tmo)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    let source_canon = try { std.sys.Fs.resolve(opts.source)? } catch { e => fail PortError { is_usage: true, msg: "failed to resolve source '${opts.source}': ${transfusion.util.fmt_io_err(e)}" } }
+    let src_st = try { std.sys.Fs.stat(source_canon)? } catch { e => fail PortError { is_usage: true, msg: "failed to stat source '${source_canon}': ${transfusion.util.fmt_io_err(e)}" } }
+    let is_single = src_st.kind == .File
+    let donor_bin_resolved: Option<str> = match opts.donor_bin {
+        .Some(dbin) => {
+            let rp = try { std.sys.Fs.resolve(dbin)? } catch { e => fail PortError { is_usage: true, msg: "failed to resolve --donor-bin '${dbin}': ${transfusion.util.fmt_io_err(e)}" } }
+            .Some(rp)
+        }
+        .None => .None
+    }
+    let case_file_resolved: Option<str> = match opts.case_file {
+        .Some(cf) => {
+            let rp = try { std.sys.Fs.resolve(cf)? } catch { e => fail PortError { is_usage: true, msg: "failed to resolve --case-file '${cf}': ${transfusion.util.fmt_io_err(e)}" } }
+            .Some(rp)
+        }
+        .None => .None
+    }
+    let stdin_file_resolved: Option<str> = match opts.stdin_file {
+        .Some(sf) => {
+            let rp = try { std.sys.Fs.resolve(sf)? } catch { e => fail PortError { is_usage: true, msg: "failed to resolve --stdin '${sf}': ${transfusion.util.fmt_io_err(e)}" } }
+            .Some(rp)
+        }
+        .None => .None
+    }
+    let case_stdin_files: Vec<str> = []
+    for c in eff_cases {
+        if (c.stdin_file_path) is .Some(csf) {
+            let rp = try { std.sys.Fs.resolve(csf)? } catch { e => fail PortError { is_usage: true, msg: "failed to resolve case stdin_file '${csf}': ${transfusion.util.fmt_io_err(e)}" } }
+            case_stdin_files.push(rp)
+        }
+    }
+    let source_name = transfusion.util.path_file_name(source_canon)
+    let pkg_name = match opts.pkg_name { .Some(n) => transfusion.port_detect.sanitize_pkg_name(n), .None => transfusion.port_detect.sanitize_pkg_name(source_name) }
+    let prot_inputs = transfusion.port_exec.ProtectedInputs {
+        blood_bin: blood_bin.clone(), donor_bin: donor_bin_resolved.clone(),
+        case_file: case_file_resolved, stdin_file: stdin_file_resolved, extra_input_files: case_stdin_files,
+    }
+    let vpaths = try { transfusion.port_exec.validate_paths_before_write(source_canon, is_single, opts.out_dir, pkg_name, prot_inputs, opts.card_svg, opts.report_file)? } catch { e => fail PortError { is_usage: true, msg: e.msg } }
+    let out_canon = vpaths.out_canon.clone()
+    let lang = try { transfusion.port_detect.detect_lang(source_canon, opts.from_lang)? } catch { e => fail PortError { is_usage: true, msg: e.msg } }
+    let (files, total_source_bytes) = try { transfusion.port_detect.enumerate_donor_files(source_canon, lang)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    let scratch = try { transfusion.util.make_temp_dir("tf-port-scratch")? } catch { e => fail PortError { is_usage: false, msg: "failed to allocate scratch dir: ${transfusion.util.fmt_io_err(e)}" } }
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    let scratch_path = std.r#test.TempDir.path(scratch)
+    let run_tmp_dir = std.path.join(scratch_path, "run-tmp")
+    try { std.sys.Fs.make_dir_all(run_tmp_dir)? } catch { e => fail PortError { is_usage: false, msg: "failed to create run TMPDIR: ${transfusion.util.fmt_io_err(e)}" } }
+    let agent_db = try { transfusion.util.make_temp_dir("tf-port-agent-db")? } catch { e => fail PortError { is_usage: false, msg: "failed to allocate agent BLOOD_DB: ${transfusion.util.fmt_io_err(e)}" } }
+    defer { std.r#test.TempDir.close_quiet(move agent_db) }
+    let donor_exec = try {
+        transfusion.port_detect.prepare_donor_exec(transfusion.port_detect.DonorPrepareReq {
+            source_canon: source_canon.clone(), is_single, lang: lang.clone(), pkg_name: pkg_name.clone(),
+            scratch_dir: scratch_path.clone(), files: files.clone(), total_source_bytes,
+            donor_bin: donor_bin_resolved.clone(), donor_cmd: opts.donor_cmd.clone(), build_cmd: opts.build_cmd.clone(),
+            per_cmd_secs: opts.timeout_secs, deadline_ns,
+        })?
+    } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    let donor_bin_mode = donor_exec.mode.clone()
+    let donor_bytes = donor_exec.measure_bytes
+    let case_baselines = try { transfusion.port_detect.capture_baselines(donor_exec, eff_cases.view_of(), run_tmp_dir, opts.timeout_secs, deadline_ns)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    let baseline = transfusion.port_detect.DonorBaseline {
+        lang: lang.clone(), source_path: source_canon.clone(), source_name: source_name.clone(), files, total_source_bytes,
+        donor_bin: donor_exec.program.clone(), donor_bytes, auto_built: donor_bin_mode == "auto_built" || donor_bin_mode == "build_cmd",
+        build_cmd_summary: donor_exec.summary.clone(), cases: case_baselines.clone(),
+    }
+    let _ = try { transfusion.port_brief.scaffold_blood_package(out_canon, pkg_name, caps.view_of(), toolchain)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    let brief_json = transfusion.port_brief.port_brief_to_json(baseline, pkg_name, caps.view_of(), toolchain, opts.public_mode)
+    try { transfusion.port_exec.write_private_file(std.path.join(out_canon, "port-brief.json"), brief_json)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    if opts.dry_run {
+        let prompt_md = transfusion.port_brief.render_port_prompt(baseline, out_canon, pkg_name, caps.view_of(), toolchain, 1, "", opts.public_mode)
+        try { transfusion.port_exec.write_private_file(std.path.join(out_canon, "PORT_PROMPT.md"), prompt_md)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+        let rep = transfusion.port_report.PortReport {
+            schema_version: 1, command: "port", ok: true, status: "dry_run", lang, source_name, pkg_name, out_dir: .Some(out_canon),
+            donor_bin_mode, toolchain, caps, caps_verified: false, max_iters: opts.max_iters, iterations_used: 0, elapsed_ms: ms_since(t0, std.sys.Clock.now()),
+            donor_bytes, blood_bytes: .None, size_delta_pct: .None, donor_median_us: .None, blood_median_us: .None, latency_delta_pct: .None,
+            speedup_x: .None, parity_ok: .None, exact_bytes_match: false, stderr_match: .None, check_ok: .None, lint_ok: .None, lint_errors: 0, lint_warnings: 0,
+            tests_ok: .None, build_ok: .None, cases_passed: 0, cases_total: eff_cases.len(), blood_bin: .None, failures: [], last_feedback_summary: .None,
+        }
+        try { transfusion.port_report.write_artifacts(rep, vpaths.card_path, vpaths.report_path, opts.public_mode)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+        return rep
+    }
+    let feedback = ""; let iters_used: u64 = 0; let last_outcome = empty_outcome(""); let failures: Vec<str> = []; let persisted_bin: Option<str> = .None
+    for iter in 1u64..=loop_iters {
+        iters_used = iter
+        let iter_dir = std.path.join(scratch_path, "iter-${iter}")
+        try { std.sys.Fs.make_dir_all(iter_dir)? } catch { e => fail PortError { is_usage: false, msg: "failed to create iter dir: ${transfusion.util.fmt_io_err(e)}" } }
+        let prompt_path = std.path.join(iter_dir, "PORT_PROMPT.md")
+        let fb_path = std.path.join(iter_dir, "feedback.txt")
+        try { transfusion.port_exec.write_private_file(prompt_path, transfusion.port_brief.render_port_prompt(baseline, out_canon, pkg_name, caps.view_of(), toolchain, iter, feedback))? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+        try { transfusion.port_exec.write_private_file(fb_path, feedback)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+        if (opts.agent_cmd) is .Some(cmd_s) {
+            if cmd_s.trim().is_empty() { fail PortError { is_usage: true, msg: "--agent-cmd must not be empty" } }
+            let a_tmo = rem_timeout_ns(deadline_ns, opts.timeout_secs)?
+            let envs: Vec<(str, str)> = [
+                ("TRANSFUSION_PROMPT_FILE", prompt_path), ("TRANSFUSION_OUT_DIR", out_canon.clone()),
+                ("TRANSFUSION_ITER", "${iter}"), ("TRANSFUSION_FEEDBACK_FILE", fb_path), ("BLOOD_DB", std.r#test.TempDir.path(agent_db)),
+            ]
+            let a_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_command_timeout_env("sh", ["-c", cmd_s.clone()], out_canon, a_tmo, envs.view_of(), transfusion.util.MAX_CAPTURE_BYTES)
+            match a_res {
+                Result.Ok(aout) => {
+                    if aout.timed_out { feedback = "[agent] timed out on iteration ${iter}"; failures.push(feedback.clone()); last_outcome = empty_outcome(feedback); break }
+                    if aout.exit_code != .Some(0) {
+                        feedback = "[agent] exited non-zero on iteration ${iter}:\n${trunc_fb("${aout.stderr}\n${aout.stdout}".trim(), 1_024)}"
+                        failures.push(feedback.clone()); last_outcome = empty_outcome(feedback); break
+                    }
+                }
+                Result.Err(e) => { feedback = "[agent] spawn failed: ${transfusion.util.fmt_io_err(e)}"; failures.push(feedback.clone()); last_outcome = empty_outcome(feedback); break }
+            }
+        }
+        let vctx = VerifyCtx {
+            out_canon: out_canon.clone(), snap_dir: std.path.join(iter_dir, "snap"), scratch_path: iter_dir.clone(),
+            run_tmp_dir: run_tmp_dir.clone(),
+            pkg_name: pkg_name.clone(), caps: caps.clone(), toolchain: toolchain.clone(), blood: blood_bin.clone(),
+            db_path: std.path.join(iter_dir, "blood-db"), donor_exec: donor_exec.clone(), donor_bytes,
+            tmp_blood_bin: std.path.join(iter_dir, "blood-${pkg_name}"), timeout_secs: opts.timeout_secs, deadline_ns,
+        }
+        last_outcome = run_one_verify_pass(vctx, case_baselines.view_of())
+        if last_outcome.passed {
+            if std.sys.Clock.now() >= deadline_ns {
+                feedback = "[timeout] overall port deadline exceeded before publication"
+                last_outcome.passed = false
+                failures.push("iter ${iter}: ${feedback}")
+                break
+            }
+            let .Some(vbytes) = last_outcome.verified_bin_bytes else {
+                feedback = "[build] missing verified binary bytes for publication"
+                last_outcome.passed = false
+                failures.push("iter ${iter}: ${feedback}")
+                break
+            }
+            let pub_bin = try { transfusion.port_exec.persist_verified_binary_bytes(vbytes.view_of(), out_canon, pkg_name)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+            persisted_bin = .Some(pub_bin); failures = []; feedback = ""; break
+        }
+        feedback = last_outcome.feedback.clone()
+        failures.push("iter ${iter}: ${trunc_fb(feedback, 256)}")
+    }
+    let rep = transfusion.port_report.PortReport {
+        schema_version: 1, command: "port", ok: last_outcome.passed, status: if last_outcome.passed { "ported" } else { "failed" },
+        lang, source_name, pkg_name, out_dir: .Some(out_canon), donor_bin_mode, toolchain, caps, caps_verified: last_outcome.caps_verified,
+        max_iters: loop_iters, iterations_used: iters_used, elapsed_ms: ms_since(t0, std.sys.Clock.now()),
+        donor_bytes, blood_bytes: last_outcome.blood_bytes, size_delta_pct: last_outcome.size_delta_pct,
+        donor_median_us: last_outcome.donor_median_us, blood_median_us: last_outcome.blood_median_us,
+        latency_delta_pct: last_outcome.latency_delta_pct, speedup_x: last_outcome.speedup_x,
+        parity_ok: last_outcome.parity_ok, exact_bytes_match: last_outcome.exact_bytes_match,
+        stderr_match: last_outcome.stderr_match, check_ok: last_outcome.check_ok, lint_ok: last_outcome.lint_ok,
+        lint_errors: last_outcome.lint_errors, lint_warnings: last_outcome.lint_warnings,
+        tests_ok: last_outcome.tests_ok, build_ok: last_outcome.build_ok,
+        cases_passed: last_outcome.cases_passed, cases_total: eff_cases.len(),
+        blood_bin: persisted_bin, failures, last_feedback_summary: if last_outcome.passed || feedback.is_empty() { .None } else { .Some(trunc_fb(feedback, 1_024)) },
+    }
+    try { transfusion.port_report.write_artifacts(rep, vpaths.card_path, vpaths.report_path, opts.public_mode)? } catch { e => fail PortError { is_usage: false, msg: e.msg } }
+    rep
+}

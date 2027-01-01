@@ -1,0 +1,3447 @@
+namespace transfusion.up
+
+/// Maximum bridge-stop iterations for `blood rewrite --to`.
+const MAX_REWRITE_ITERS: u64 = 8
+
+/// Configuration for `transfusion plan`.
+pub struct PlanOptions {
+    pub dir: str,
+    pub from_ver: Option<str> = .None,
+    pub to_ver: Option<str>,
+    pub blood: Option<str>,
+    pub out_file: Option<str>,
+    pub offline: bool,
+    pub allow_local_git: bool = false,
+    pub refresh_pins: bool = false,
+    pub migrations_dir: Option<str> = .None,
+    pub std_store: Option<str> = .None,
+}
+
+/// Configuration for `transfusion up`.
+pub struct UpOptions {
+    pub dir: str,
+    pub from_ver: Option<str> = .None,
+    pub to_ver: Option<str>,
+    pub blood: Option<str>,
+    pub old_blood: Option<str>,
+    pub ratchet: bool,
+    pub card_svg: Option<str>,
+    pub report_file: Option<str>,
+    pub emit_packets: Option<str>,
+    pub public_mode: bool,
+    pub allow_dirty: bool,
+    pub allow_cap_widening: bool,
+    pub offline: bool,
+    pub skip_tests: bool,
+    pub allow_local_git: bool = false,
+    pub refresh_pins: bool = false,
+    pub migrations_dir: Option<str> = .None,
+    pub std_store: Option<str> = .None,
+}
+
+/// Configuration for `transfusion verify`.
+pub struct VerifyOptions {
+    pub dir: str,
+    pub blood: Option<str>,
+    pub skip_tests: bool,
+    pub offline: bool,
+    pub allow_local_git: bool = false,
+    pub std_store: Option<str> = .None,
+}
+
+priv struct RootManifestInfo {
+    kind: str,
+    path: str,
+    text: str,
+    ast: transfusion.manifest_ast.ManifestAst,
+}
+
+priv struct ManifestSnapshot {
+    path: str,
+    text: str,
+    ast: transfusion.manifest_ast.ManifestAst,
+}
+
+priv struct RewriteReq {
+    repo_canon: str,
+    blood_bin: str,
+    from_ver: str,
+    to_ver: str,
+    env_cfg: transfusion.util.BloodEnvConfig,
+    migrations_mode: str,
+    migrations_dir: Option<str>,
+    scratch_parent: Option<str> = .None,
+    real_repo_canon: Option<str> = .None,
+}
+
+priv struct BuildReq {
+    repo_canon: str,
+    blood: str,
+    entry: str,
+    out_path: str,
+    env_cfg: transfusion.util.BloodEnvConfig,
+}
+
+priv struct VerifyOutcome {
+    check_ok: Option<bool>,
+    lint_ok: Option<bool>,
+    lint_errors: u64,
+    lint_warnings: u64,
+    tests_ok: Option<bool>,
+    failed_stage: Option<str>,
+    packets: Vec<transfusion.fix_packets.FixPacket>,
+    stages: Vec<transfusion.card.StageResult>,
+}
+
+priv struct RewriteJsonInfo {
+    ok: bool,
+    from: Option<str>,
+    to: str,
+    requested_to: Option<str>,
+    blocked_len: u64,
+    files_len: u64,
+    notes_len: u64,
+}
+
+/// Parses `X.Y.Z` out of `blood --version` output (e.g. `blood 0.0.30 (#...)`).
+pub fn parse_blood_version_banner(banner: str) -> Option<str> {
+    let trimmed = banner.trim()
+    let toks = trimmed.split(" ")
+    for tok in toks {
+        let t = tok.trim()
+        let clean = if t.starts_with("v") && t.len() > 1 {
+            let v: view str = t[1..t.len()]
+            v.to_owned()
+        } else {
+            t.clone()
+        }
+        let vr: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(clean)
+        if (vr) is Result.Ok(_) {
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+/// Queries `<blood> --version` in `cwd` with a scrubbed environment (`unset BLOOD_STD_STORE`,
+/// `unset BLOODX_*`, `unset BLOOD_PKG_ALLOW_LOCAL`, `unset BLOOD_DB`) and returns its semver string.
+pub fn query_blood_version_in(blood: str, cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let probe_cfg = transfusion.util.BloodEnvConfig {
+        offline: true,
+        allow_local_git: false,
+        std_store: .None,
+        unset_std_store: true,
+        bloodx_mode: .None,
+        bloodx_fork_std_store: .None,
+        scrub_bloodx: true,
+        unset_blood_db: true,
+    }
+    let res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(blood, ["--version"], cwd, 10_000_000_000, probe_cfg)
+    let Result.Ok(out) = res else { return .None }
+    if out.timed_out || out.stdout_truncated || out.stderr_truncated || out.exit_code != .Some(0) { return .None }
+    parse_blood_version_banner("${out.stdout} ${out.stderr}")
+}
+
+/// Queries `<blood> --version` and returns its parsed semver string.
+pub fn query_blood_version(blood: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    query_blood_version_in(blood, "")
+}
+
+priv fn collect_toolchain_candidates(base: str, mut out: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return }
+    let root = std.path.join(home, base)
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(root)
+    let Result.Ok(entries) = entries_res else { return }
+    for e in entries {
+        if !e.name.starts_with("v") || e.name.len() < 2 { continue }
+        let vv: view str = e.name[1..e.name.len()]
+        let ver = vv.to_owned()
+        let vr: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(ver)
+        if (vr) is Result.Err(_) { continue }
+        let cand = std.path.join(root, "${e.name}/blood")
+        if transfusion.util.is_file(cand) {
+            out.push(cand)
+        }
+    }
+}
+
+/// Resolves an executable path once to an absolute path:
+/// - paths containing `/` are canonicalized directly
+/// - bare names search `$PATH` directories for the first regular file
+priv fn resolve_exec_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if bin.contains("/") {
+        return try { .Some(std.sys.Fs.resolve(bin)?) } catch { std.sys.IoError { .. } => .None }
+    }
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, bin)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))
+        if (st_res) is Result.Ok(st) {
+            if st.kind == .File && (st.mode.to_u32() & 73u32) != 0u32 {
+                return try { .Some(std.sys.Fs.resolve(cand)?) } catch { std.sys.IoError { .. } => .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+/// Discovers the target `blood` binary in `cwd` by resolving and probing `--version` on all candidates BEFORE selecting.
+/// When `target_ver` is explicit, requires an exact version match (else returns `("", .None)`).
+pub fn discover_blood_in(
+    explicit: Option<str>,
+    target_ver: Option<str>,
+    cwd: str,
+) -> (str, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (explicit) is .Some(bb) {
+        let .Some(abs) = resolve_exec_path(bb) else { return ("", .None) }
+        return (abs.clone(), query_blood_version_in(abs, cwd))
+    }
+    let cands: Vec<str> = []
+    collect_toolchain_candidates(".local/lib/blood", mut cands)
+    collect_toolchain_candidates(".blood/toolchains", mut cands)
+    if (resolve_exec_path("blood")) is .Some(pb) {
+        cands.push(pb)
+    }
+
+    let best_bin: Option<str> = .None
+    let best_ver = ""
+    for cand in cands {
+        let .Some(ver) = query_blood_version_in(cand, cwd) else { continue }
+        if (target_ver) is .Some(tv) {
+            if ver == tv {
+                return (cand.clone(), .Some(ver))
+            }
+            continue
+        }
+        if (best_bin) is .None || transfusion.packs.compare_semver(ver, best_ver) > 0 {
+            best_bin = .Some(cand.clone())
+            best_ver = ver
+        }
+    }
+    if (target_ver) is .Some(_) {
+        return ("", .None)
+    }
+    match best_bin {
+        .Some(b) => (b, .Some(best_ver))
+        .None => ("blood", .None)
+    }
+}
+
+/// Discovers the target `blood` binary by resolving and probing `--version` on all candidates BEFORE selecting.
+/// When `target_ver` is explicit, requires an exact version match (else returns `("", .None)`).
+pub fn discover_blood(
+    explicit: Option<str>,
+    target_ver: Option<str>,
+) -> (str, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    discover_blood_in(explicit, target_ver, "")
+}
+
+priv fn discover_old_blood(
+    explicit: Option<str>,
+    from_ver: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (explicit) is .Some(ob) {
+        let .Some(abs) = resolve_exec_path(ob) else {
+            return Result.Err("--old-blood binary not found or not executable: ${ob}")
+        }
+        let v = query_blood_version(abs)
+        if v == .Some(from_ver.clone()) { return Result.Ok(abs) }
+        let got = v ?? "unknown"
+        return Result.Err("--old-blood ${ob} reported version ${got}, expected ${from_ver}")
+    }
+    let (found, ver_opt) = discover_blood(.None, .Some(from_ver.clone()))
+    if !found.is_empty() && ver_opt == .Some(from_ver.clone()) {
+        Result.Ok(found)
+    } else {
+        Result.Err("baseline blood ${from_ver} compiler not found; pass --old-blood <PATH>")
+    }
+}
+
+priv fn read_manifest_file(path: str) -> (str, transfusion.manifest_ast.ManifestAst) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let bytes = try { transfusion.util.read_regular_bytes_nofollow(path)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to read ${path}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        Malformed { .. } => fail transfusion.util.MsgError { msg: "invalid UTF-8 in ${path}" }
+    }
+    let ast = transfusion.manifest_ast.parse_manifest_strict(text)?
+    (text, ast)
+}
+
+priv fn read_root_manifest(repo_canon: str) -> RootManifestInfo needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let ws = std.path.join(repo_canon, "workspace.blood")
+    let pkg = std.path.join(repo_canon, "package.blood")
+    let (kind, path) = if transfusion.util.is_regular_nofollow(ws) {
+        ("workspace", ws)
+    } else if transfusion.util.is_regular_nofollow(pkg) {
+        ("package", pkg)
+    } else {
+        fail transfusion.util.MsgError { msg: "no workspace.blood or package.blood found in ${repo_canon}" }
+    }
+    let (text, ast) = read_manifest_file(path)?
+    RootManifestInfo { kind, path, text, ast }
+}
+
+priv fn load_all_manifests(
+    repo_canon: str,
+    root: RootManifestInfo,
+) -> Vec<ManifestSnapshot> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let out: Vec<ManifestSnapshot> = [
+        ManifestSnapshot { path: root.path.clone(), text: root.text.clone(), ast: root.ast.clone() },
+    ]
+    if root.kind == "workspace" {
+        let members = transfusion.packs.workspace_member_manifests(repo_canon, root.ast)?
+        for mp in members {
+            let (mt, ma) = read_manifest_file(mp)?
+            out.push(ManifestSnapshot { path: mp.clone(), text: mt, ast: ma })
+        }
+    }
+    out
+}
+
+priv fn manifest_has_external_deps(ast: transfusion.manifest_ast.ManifestAst) -> bool {
+    for d in ast.deps {
+        match d.source {
+            .Blood => return true
+            .Git { .. } => return true
+            _ => {}
+        }
+    }
+    for d in ast.test_deps {
+        match d.source {
+            .Blood => return true
+            .Git { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn check_git_clean(repo_canon: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let inside = try transfusion.util.run_git_scrubbed(["rev-parse", "--is-inside-work-tree"], repo_canon, 10_000_000_000, 4096)
+    let in_out = match inside {
+        Result.Ok(o) => o
+        Result.Err(e) => return Result.Err("git clean-tree probe spawn failed: ${transfusion.util.fmt_io_err(e)}")
+    }
+    if in_out.timed_out || in_out.stdout_truncated || in_out.stderr_truncated {
+        return Result.Err("git clean-tree probe timed out or output truncated")
+    }
+    if in_out.exit_code != .Some(0) {
+        let err_l = std.text.ascii_lower_str(in_out.stderr)
+        if err_l.contains("not a git repository") {
+            return Result.Ok(())
+        }
+        let diag = in_out.stderr.trim()
+        return Result.Err("git clean-tree probe failed: ${if diag.is_empty() { "nonzero exit" } else { diag }}")
+    }
+    let in_val = in_out.stdout.trim()
+    if in_val == "false" {
+        return Result.Ok(())
+    }
+    if in_val != "true" {
+        return Result.Err("git clean-tree probe returned unexpected output: ${in_val}")
+    }
+    let st = try transfusion.util.run_git_scrubbed(["status", "--porcelain"], repo_canon, 10_000_000_000, 65536)
+    let st_out = match st {
+        Result.Ok(o) => o
+        Result.Err(e) => return Result.Err("failed to run git status: ${transfusion.util.fmt_io_err(e)}")
+    }
+    if st_out.timed_out || st_out.stdout_truncated || st_out.stderr_truncated {
+        return Result.Err("git status timed out or output truncated")
+    }
+    if st_out.exit_code != .Some(0) {
+        let diag = st_out.stderr.trim()
+        return Result.Err("git status exited with error${if diag.is_empty() { "" } else { ": ${diag}" }}")
+    }
+    if !st_out.stdout.trim().is_empty() {
+        return Result.Err("working tree is dirty; commit/stash changes or pass --allow-dirty")
+    }
+    Result.Ok(())
+}
+
+/// Validates requested output paths are outside `repo_canon` and journal root,
+/// regular (rejects symlinks, FIFOs, sockets, devices, dirs), and pairwise distinct.
+pub fn validate_output_paths(
+    repo_canon: str,
+    journal_root_opt: Option<str>,
+    paths: [str],
+) -> () needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let seen: Set<str> = Set.new()
+    let flavor = std.path.host_flavor()
+    for p in paths {
+        if p.is_empty() {
+            fail transfusion.util.MsgError { msg: "empty output path" }
+        }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+        if (st_res) is Result.Ok(st) {
+            if st.kind != .File {
+                fail transfusion.util.MsgError { msg: "refusing non-regular output path: ${p}" }
+            }
+        }
+        let parent = transfusion.util.path_parent_or_dot(p)
+        let canon_parent = try { std.sys.Fs.resolve(parent)? } catch {
+            e => fail transfusion.util.MsgError { msg: "output parent cannot be resolved for ${p}: ${transfusion.util.fmt_io_err(e)}" }
+        }
+        let leaf = transfusion.util.path_file_name(p)
+        let canon_target = std.path.join(canon_parent, leaf)
+        if canon_target == repo_canon
+            || canon_parent == repo_canon
+            || std.path.is_under_in(flavor, canon_parent, repo_canon)
+            || std.path.is_under_in(flavor, canon_target, repo_canon)
+        {
+            fail transfusion.util.MsgError { msg: "refusing artifact output inside checkout root: ${p}" }
+        }
+        if (journal_root_opt) is .Some(jroot) {
+            if canon_target == jroot
+                || canon_parent == jroot
+                || std.path.is_under_in(flavor, canon_parent, jroot)
+                || std.path.is_under_in(flavor, canon_target, jroot)
+            {
+                fail transfusion.util.MsgError { msg: "refusing artifact output inside journal root: ${p}" }
+            }
+        }
+        if !seen.insert(canon_target) {
+            fail transfusion.util.MsgError { msg: "duplicate/aliasing artifact output path: ${p}" }
+        }
+    }
+}
+
+priv fn j_obj_field(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> Option<u64> {
+    match tree.nodes[obj_idx] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == key { return .Some(f.val) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn j_arr_len(tree: transfusion.json_strict.JsonTree, obj_idx: u64, key: str) -> u64 {
+    let .Some(idx) = j_obj_field(tree, obj_idx, key) else { return 0 }
+    match tree.nodes[idx] {
+        .Array { len, .. } => len
+        _ => 0
+    }
+}
+
+/// Strictly parses `blood rewrite --json` output into structured fields.
+/// Requires `ok: bool` and explicit `to: str`; validates types of `from`, `blocked`, and `requested_to`.
+pub fn parse_rewrite_json(stdout: str) -> Result<RewriteJsonInfo, str> {
+    let lines = stdout.lines()
+    let parsed: Option<RewriteJsonInfo> = .None
+    for line in lines {
+        let t: view str = line.trim_view()
+        if !t.starts_with("{") { continue }
+        if (parsed) is .Some(_) {
+            return Result.Err("rewrite command emitted multiple JSON objects")
+        }
+        let tree_res: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(t.to_owned())
+        let Result.Ok(tree) = tree_res else { return Result.Err("malformed rewrite JSON output") }
+        let ok = match j_obj_field(tree, tree.root, "ok") {
+            .Some(oi) => match tree.nodes[oi] { .Bool { value } => value, _ => return Result.Err("rewrite JSON ok field is not bool") }
+            .None => return Result.Err("rewrite JSON missing ok field")
+        }
+        let to_s = match j_obj_field(tree, tree.root, "to") {
+            .Some(ti) => match tree.nodes[ti] { .Str { value } => value.clone(), _ => return Result.Err("rewrite JSON to field must be string") }
+            .None => return Result.Err("rewrite JSON missing required to field")
+        }
+        let from_s: Option<str> = match j_obj_field(tree, tree.root, "from") {
+            .Some(fi) => match tree.nodes[fi] { .Str { value } => .Some(value.clone()), .Null => .None, _ => return Result.Err("rewrite JSON from field must be string") }
+            .None => .None
+        }
+        let req_to: Option<str> = match j_obj_field(tree, tree.root, "requested_to") {
+            .Some(ri) => match tree.nodes[ri] { .Str { value } => .Some(value.clone()), .Null => .None, _ => return Result.Err("rewrite JSON requested_to field must be string or null") }
+            .None => .None
+        }
+        let blocked_len: u64 = match j_obj_field(tree, tree.root, "blocked") {
+            .Some(bi) => match tree.nodes[bi] { .Array { len, .. } => len, _ => return Result.Err("rewrite JSON blocked field must be array") }
+            .None => 0
+        }
+        let files_len: u64 = match j_obj_field(tree, tree.root, "files") {
+            .Some(fi) => match tree.nodes[fi] { .Array { len, .. } => len, _ => return Result.Err("rewrite JSON files field must be array") }
+            .None => return Result.Err("rewrite JSON missing required files field")
+        }
+        let notes_len: u64 = match j_obj_field(tree, tree.root, "notes") {
+            .Some(ni) => match tree.nodes[ni] { .Array { len, .. } => len, _ => return Result.Err("rewrite JSON notes field must be array") }
+            .None => 0
+        }
+        parsed = .Some(RewriteJsonInfo { ok, from: from_s, to: to_s, requested_to: req_to, blocked_len, files_len, notes_len })
+    }
+    match parsed {
+        .Some(v) => Result.Ok(v)
+        .None => Result.Err("rewrite command emitted no structured JSON")
+    }
+}
+
+/// Validates the ENTIRE lint output stream: every non-empty line MUST be valid JSON
+/// and there must be exactly one valid lint report object with numeric `errors`/`warnings`.
+pub fn parse_lint_counts(stdout: str, stderr: str) -> Option<(u64, u64)> {
+    let all_lines: Vec<str> = []
+    for l in stdout.lines() { all_lines.push(l.clone()) }
+    for l in stderr.lines() { all_lines.push(l.clone()) }
+    let found: Option<(u64, u64)> = .None
+    for line in all_lines {
+        let t: view str = line.trim_view()
+        if t.is_empty() { continue }
+        if !t.starts_with("{") { return .None }
+        let tree_res: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(t.to_owned())
+        let Result.Ok(tree) = tree_res else { return .None }
+        let errs: Option<u64> = .None
+        let warns: Option<u64> = .None
+        if (tree.nodes[tree.root]) is .Object { start, len } {
+            for i in 0u64..len {
+                let f = tree.fields[start + i]
+                if f.key == "errors" {
+                    if (tree.nodes[f.val]) is .Number { norm } {
+                        errs = transfusion.json_num.parse_canonical_u64(norm)
+                    } else {
+                        return .None
+                    }
+                } else if f.key == "warnings" {
+                    if (tree.nodes[f.val]) is .Number { norm } {
+                        warns = transfusion.json_num.parse_canonical_u64(norm)
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+        let (.Some(ev), .Some(wv)) = (errs, warns) else { return .None }
+        if (found) is .Some(_) {
+            // Multiple lint JSON records in one stream are rejected as contradictory/ambiguous.
+            return .None
+        }
+        found = .Some((ev, wv))
+    }
+    found
+}
+
+/// Process status passed to `evaluate_lint_output`.
+@derive(Copy)
+pub struct LintRunMeta {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Evaluates `blood lint --format=json` strictly:
+/// - exit 0 requires valid JSON with `errors == 0`
+/// - exit 1 is accepted ONLY for warning-only JSON (`errors == 0 && warnings > 0`)
+pub fn evaluate_lint_output(meta: LintRunMeta, stdout: str, stderr: str) -> (bool, u64, u64, str) {
+    if meta.timed_out || meta.truncated {
+        return (false, 1, 0, "blood lint timed out or truncated")
+    }
+    let .Some((ev, wv)) = parse_lint_counts(stdout, stderr) else {
+        return (false, 1, 0, "blood lint output missing valid JSON counts")
+    }
+    if meta.exit_code == .Some(0) && ev == 0 {
+        return (true, ev, wv, "${ev} error(s), ${wv} warning(s)")
+    }
+    if meta.exit_code == .Some(1) && ev == 0 && wv > 0 {
+        return (true, ev, wv, "${ev} error(s), ${wv} warning(s) (warning-only)")
+    }
+    (false, if ev > 0 { ev } else { 1 }, wv, "${ev} error(s), ${wv} warning(s)")
+}
+
+priv fn ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+}
+
+/// Runs verification gates (`check`, `lint`, `test`) inside an isolated scratch `--db`.
+priv fn run_verify_gates(
+    repo_canon: str,
+    blood: str,
+    skip_tests: bool,
+    env_cfg: transfusion.util.BloodEnvConfig,
+    toolchain_variant: Option<str>,
+) -> VerifyOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let stages: Vec<transfusion.card.StageResult> = []
+    let packets: Vec<transfusion.fix_packets.FixPacket> = []
+    let failed_stage: Option<str> = .None
+    let repo_name = transfusion.util.path_file_name(repo_canon)
+    let db_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-verify-db")
+    let Result.Ok(db) = db_res else {
+        stages.push(transfusion.card.StageResult { name: "check", status: "fail", duration_ms: 0, detail: "failed to allocate scratch --db" })
+        packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "compile_error",
+            code: "check_failed",
+            file: .None,
+            message: "failed to allocate scratch --db",
+            rule: "verify_scratch_db",
+            suggestion: "Verify TMPDIR is writable and has available disk space.",
+            verify_cmd: "transfusion verify .",
+        }))
+        return VerifyOutcome { check_ok: .Some(false), lint_ok: .None, lint_errors: 0, lint_warnings: 0, tests_ok: .None, failed_stage: .Some("check"), packets, stages }
+    }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+    let db_path = std.r#test.TempDir.path(db)
+    let has_lock = transfusion.util.is_regular_nofollow(std.path.join(repo_canon, "package.lock"))
+    let timeout_ns = transfusion.util.secs_to_ns(180)
+
+    let cargs: Vec<str> = []
+    if has_lock { cargs.push("--frozen") }
+    cargs.push("check")
+    cargs.push("--all-errors")
+    cargs.push("--db")
+    cargs.push(db_path.clone())
+    cargs.push("--format=json")
+    let t0 = std.sys.Clock.now()
+    let cres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(blood, cargs.view_of(), repo_canon, timeout_ns, env_cfg)
+    let check_ok = false
+    let check_detail = ""
+    match cres {
+        Result.Ok(out) => {
+            if out.timed_out {
+                check_detail = "blood check timed out"
+                packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "compile_error", code: "check_failed", file: .None, message: check_detail.clone(), rule: "blood_check_timeout", suggestion: "Re-run blood check directly to inspect compilation performance.", verify_cmd: "transfusion verify ." }))
+            } else if out.stdout_truncated || out.stderr_truncated {
+                check_detail = "blood check output truncated"
+                packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "compile_error", code: "check_failed", file: .None, message: check_detail.clone(), rule: "blood_check_truncated", suggestion: "Run blood check directly to inspect all diagnostics.", verify_cmd: "transfusion verify ." }))
+            } else if out.exit_code == .Some(0) {
+                check_ok = true
+                check_detail = "0 errors"
+            } else {
+                let ps = transfusion.fix_packets.packets_from_check_output_with_variant(repo_name, out.stdout, out.stderr, toolchain_variant)
+                for p in ps { packets.push(p.clone()) }
+                if packets.len() == 0 {
+                    let msg = "${out.stdout.trim()} ${out.stderr.trim()}".trim()
+                    let d = transfusion.fleet_diag.Diagnostic {
+                        repo: repo_name.clone(),
+                        code: "check_failed",
+                        file: .None,
+                        line: .None,
+                        message: if msg.is_empty() { "blood check failed" } else { msg.clone() },
+                        raw: msg,
+                    }
+                    packets.push(transfusion.fix_packets.from_diagnostic_with_variant(d, toolchain_variant))
+                }
+                check_detail = "${packets.len()} diagnostic(s)"
+            }
+        }
+        Result.Err(e) => {
+            check_detail = "failed to run blood check: ${transfusion.util.fmt_io_err(e)}"
+            packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "compile_error", code: "check_failed", file: .None, message: check_detail.clone(), rule: "blood_check_spawn", suggestion: "Verify --blood points to an executable compiler binary.", verify_cmd: "transfusion verify ." }))
+        }
+    }
+    if !check_ok { failed_stage = .Some("check") }
+    stages.push(transfusion.card.StageResult {
+        name: "check",
+        status: if check_ok { "pass" } else { "fail" },
+        duration_ms: ms_since(t0, std.sys.Clock.now()),
+        detail: check_detail,
+    })
+
+    let lint_ok: Option<bool> = .None
+    let lint_errors: u64 = 0
+    let lint_warnings: u64 = 0
+    if check_ok {
+        let largs: Vec<str> = ["lint", "--db", db_path.clone(), "--format=json"]
+        let t1 = std.sys.Clock.now()
+        let lres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(blood, largs.view_of(), repo_canon, timeout_ns, env_cfg)
+        let ld = ""
+        match lres {
+            Result.Ok(out) => {
+                let (lok, le, lw, msg) = evaluate_lint_output(
+                    LintRunMeta {
+                        exit_code: out.exit_code,
+                        timed_out: out.timed_out,
+                        truncated: out.stdout_truncated || out.stderr_truncated,
+                    },
+                    out.stdout,
+                    out.stderr,
+                )
+                lint_ok = .Some(lok)
+                lint_errors = le
+                lint_warnings = lw
+                ld = msg.clone()
+                if !lok {
+                    if (failed_stage) is .None { failed_stage = .Some("lint") }
+                    let lps = transfusion.fix_packets.packets_from_check_output_with_variant(repo_name, out.stdout, out.stderr, toolchain_variant)
+                    if lps.len() > 0 {
+                        for lp in lps { packets.push(lp.clone()) }
+                    } else {
+                        let d = transfusion.fleet_diag.Diagnostic {
+                            repo: repo_name.clone(),
+                            code: "lint_failed",
+                            file: .None,
+                            line: .None,
+                            message: "blood lint failed: ${msg}",
+                            raw: "${out.stdout.trim()} ${out.stderr.trim()}".trim(),
+                        }
+                        packets.push(transfusion.fix_packets.from_diagnostic_with_variant(d, toolchain_variant))
+                    }
+                }
+            }
+            Result.Err(e) => {
+                lint_ok = .Some(false)
+                lint_errors = 1
+                ld = "failed to run blood lint: ${transfusion.util.fmt_io_err(e)}"
+                if (failed_stage) is .None { failed_stage = .Some("lint") }
+                packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "lint_error", code: "lint_failed", file: .None, message: ld.clone(), rule: "blood_lint_spawn", suggestion: "Verify --blood points to an executable compiler binary.", verify_cmd: "transfusion verify ." }))
+            }
+        }
+        stages.push(transfusion.card.StageResult {
+            name: "lint",
+            status: if lint_ok == .Some(true) { "pass" } else { "fail" },
+            duration_ms: ms_since(t1, std.sys.Clock.now()),
+            detail: ld,
+        })
+    }
+
+    let tests_ok: Option<bool> = .None
+    if check_ok && !skip_tests {
+        let targs: Vec<str> = ["test", "--db", db_path.clone()]
+        let t2 = std.sys.Clock.now()
+        let tres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(blood, targs.view_of(), repo_canon, timeout_ns, env_cfg)
+        let td = ""
+        match tres {
+            Result.Ok(out) => {
+                let combined = "${out.stdout}\n${out.stderr}"
+                if out.timed_out {
+                    tests_ok = .Some(false)
+                    td = "blood test timed out"
+                    if (failed_stage) is .None { failed_stage = .Some("test") }
+                    packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "test_error", code: "test_failed", file: .None, message: td.clone(), rule: "blood_test_timeout", suggestion: "Run blood test directly to identify hanging or slow test cases.", verify_cmd: "transfusion verify ." }))
+                } else if out.exit_code == .Some(0) {
+                    tests_ok = .Some(true)
+                    td = "all tests passed"
+                } else if out.exit_code == .Some(2) && combined.contains("no matching tests") {
+                    tests_ok = .None
+                    td = "no matching tests"
+                } else {
+                    tests_ok = .Some(false)
+                    td = "blood test failed"
+                    if (failed_stage) is .None { failed_stage = .Some("test") }
+                    let d = transfusion.fleet_diag.Diagnostic {
+                        repo: repo_name.clone(),
+                        code: "test_failed",
+                        file: .None,
+                        line: .None,
+                        message: combined.trim(),
+                        raw: combined.trim(),
+                    }
+                    packets.push(transfusion.fix_packets.from_diagnostic_with_variant(d, toolchain_variant))
+                }
+            }
+            Result.Err(e) => {
+                tests_ok = .Some(false)
+                td = "failed to run blood test: ${transfusion.util.fmt_io_err(e)}"
+                if (failed_stage) is .None { failed_stage = .Some("test") }
+                packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "test_error", code: "test_failed", file: .None, message: td.clone(), rule: "blood_test_spawn", suggestion: "Verify --blood points to an executable compiler binary.", verify_cmd: "transfusion verify ." }))
+            }
+        }
+        let test_status = match tests_ok {
+            .Some(true) => "pass"
+            .Some(false) => "fail"
+            .None => "skipped"
+        }
+        stages.push(transfusion.card.StageResult {
+            name: "test",
+            status: test_status,
+            duration_ms: ms_since(t2, std.sys.Clock.now()),
+            detail: td,
+        })
+    }
+
+    VerifyOutcome { check_ok: .Some(check_ok), lint_ok, lint_errors, lint_warnings, tests_ok, failed_stage, packets, stages }
+}
+
+priv struct RewriteErr {
+    stdout: str,
+    stderr: str,
+    msg: str,
+}
+
+priv fn rw_err_msg(msg: str) -> RewriteErr {
+    let eff = if msg.trim().is_empty() { "blood rewrite failed" } else { msg.clone() }
+    RewriteErr { stdout: "", stderr: "", msg: eff }
+}
+
+priv fn rw_err_streams(stdout: str, stderr: str, fallback: str) -> RewriteErr {
+    let combined = "${stdout.trim()} ${stderr.trim()}".trim()
+    let eff = if combined.is_empty() { fallback.clone() } else { combined }
+    RewriteErr { stdout: stdout.clone(), stderr: stderr.clone(), msg: eff }
+}
+
+priv fn is_official_blood_locked_dep(ld: transfusion.workspace_env.LockedDepInfo) -> bool {
+    if ld.is_blood_source { return true }
+    let low = std.text.ascii_lower_str(ld.url.trim())
+    while low.ends_with("/") {
+        let v: view str = low[0..low.len() - 1]
+        low = v.to_owned()
+    }
+    let ssh_user = "git"
+    let ssh_rest = "github.com:anomalyco/blood.git"
+    let is_ssh_official = low.len() == ssh_user.len() + 1 + ssh_rest.len()
+        && low.starts_with(ssh_user)
+        && low.byte(ssh_user.len()) == 64u8
+        && low.ends_with(ssh_rest)
+    low == "https://github.com/anomalyco/blood"
+        || low == "https://github.com/anomalyco/blood.git"
+        || is_ssh_official
+}
+
+/// Infers a historical baseline Blood version from official Blood entries in `package.lock`
+/// (e.g. `source: .Blood` or `github.com/anomalyco/blood` with `ref: "refs/tags/v0.0.20"`),
+/// strictly ignoring third-party dependency tags.
+pub fn infer_toolchain_from_lockfile(repo_canon: str) -> Option<str> needs { std.sys.Fs } {
+    let parsed = match transfusion.workspace_env.read_and_parse_lockfile(repo_canon) {
+        Result.Ok(.Some(deps)) => deps
+        _ => return .None
+    }
+    let prefix = "refs/tags/v"
+    for ld in parsed {
+        if !is_official_blood_locked_dep(ld) { continue }
+        let .Some(rn) = ld.ref_name else { continue }
+        let t = rn.trim()
+        if !t.starts_with(prefix) || t.len() <= prefix.len() { continue }
+        let vv: view str = t[prefix.len()..t.len()]
+        let cand = vv.to_owned()
+        if (try transfusion.codemod.validate_semver(cand)) is Result.Ok(_) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn resolve_effective_from(
+    repo_canon: str,
+    manifest_tc: Option<transfusion.manifest_ast.StrSpan>,
+    explicit_from: Option<str>,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if (explicit_from) is .Some(fv) {
+        if (try transfusion.codemod.validate_semver(fv)) is Result.Err(e) {
+            return Result.Err(("unsupported", e.msg))
+        }
+        if (manifest_tc) is .Some(tc) {
+            if tc.value != fv {
+                return Result.Err(("pin_mismatch", "--from ${fv} does not match manifest toolchain ${tc.value}"))
+            }
+        }
+        return Result.Ok(fv.clone())
+    }
+    if (manifest_tc) is .Some(tc) {
+        return Result.Ok(tc.value.clone())
+    }
+    if (infer_toolchain_from_lockfile(repo_canon)) is .Some(lv) {
+        return Result.Ok(lv)
+    }
+    Result.Err(("unpinned", "manifest has no toolchain pin"))
+}
+
+/// Strictly parses `blood rewrite <RULES.blood> --json` or `--pass` output,
+/// requiring a JSON array `"files"` field and returning `(files_len, notes_len, file_paths)`.
+priv fn parse_rewrite_rule_json_with_files(stdout: str, expected_to: Option<str>, expected_migration: Option<str>) -> Result<(u64, u64, Vec<str>), str> {
+    let parsed: Option<(u64, u64, Vec<str>)> = .None
+    for line in stdout.lines() {
+        let t: view str = line.trim_view()
+        if !t.starts_with("{") { continue }
+        if (parsed) is .Some(_) {
+            return Result.Err("rewrite rule command emitted multiple JSON objects")
+        }
+        let tree_res: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(t.to_owned())
+        let Result.Ok(tree) = tree_res else { return Result.Err("malformed rewrite JSON output") }
+        let ok = match j_obj_field(tree, tree.root, "ok") {
+            .Some(oi) => match tree.nodes[oi] { .Bool { value } => value, _ => return Result.Err("rewrite JSON ok field is not bool") }
+            .None => return Result.Err("rewrite JSON missing ok field")
+        }
+        if !ok {
+            return Result.Err(t.to_owned())
+        }
+        if (expected_to) is .Some(exp_to) {
+            let confirmed_target = match j_obj_field(tree, tree.root, "to") {
+                .Some(ti) => match tree.nodes[ti] {
+                    .Str { value } => {
+                        if value != exp_to {
+                            return Result.Err("rewrite rule reported to='${value}', expected '${exp_to}'")
+                        }
+                        true
+                    }
+                    _ => return Result.Err("rewrite JSON to field must be string")
+                }
+                .None => false
+            }
+            if !confirmed_target {
+                let .Some(exp_mig) = expected_migration else {
+                    return Result.Err("rewrite JSON missing required to field")
+                }
+                match j_obj_field(tree, tree.root, "migration") {
+                    .Some(mi) => match tree.nodes[mi] {
+                        .Str { value } => {
+                            if value != exp_mig {
+                                return Result.Err("rewrite rule reported migration='${value}', expected '${exp_mig}'")
+                            }
+                        }
+                        _ => return Result.Err("rewrite JSON migration field must be string")
+                    }
+                    .None => return Result.Err("rewrite JSON missing required to/migration confirmation field")
+                }
+            }
+        }
+        let blocked_len: u64 = match j_obj_field(tree, tree.root, "blocked") {
+            .Some(bi) => match tree.nodes[bi] { .Array { len, .. } => len, _ => return Result.Err("rewrite JSON blocked field must be array") }
+            .None => 0
+        }
+        if blocked_len > 0 {
+            return Result.Err("blood rewrite reported ${blocked_len} blocked move(s)")
+        }
+        let file_paths: Vec<str> = []
+        let files_len: u64 = match j_obj_field(tree, tree.root, "files") {
+            .Some(fi) => match tree.nodes[fi] {
+                .Array { start, len } => {
+                    for idx in 0u64..len {
+                        let item_idx = tree.items[start + idx]
+                        match tree.nodes[item_idx] {
+                            .Str { value } => file_paths.push(value.clone())
+                            .Object { .. } => {
+                                let p_opt: Option<str> = match j_obj_field(tree, item_idx, "path") {
+                                    .Some(pi) => match tree.nodes[pi] { .Str { value } => .Some(value.clone()), _ => .None }
+                                    .None => match j_obj_field(tree, item_idx, "file") {
+                                        .Some(fi2) => match tree.nodes[fi2] { .Str { value } => .Some(value.clone()), _ => .None }
+                                        .None => .None
+                                    }
+                                }
+                                if (p_opt) is .Some(pv) { file_paths.push(pv) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    len
+                }
+                _ => return Result.Err("rewrite JSON files field must be array")
+            }
+            .None => return Result.Err("rewrite JSON missing required files field")
+        }
+        let notes_len: u64 = match j_obj_field(tree, tree.root, "notes") {
+            .Some(ni) => match tree.nodes[ni] { .Array { len, .. } => len, _ => return Result.Err("rewrite JSON notes field must be array") }
+            .None => 0
+        }
+        parsed = .Some((files_len, notes_len, file_paths))
+    }
+    match parsed {
+        .Some(v) => Result.Ok(v)
+        .None => Result.Err("rewrite command emitted no structured JSON")
+    }
+}
+
+/// Strictly parses `blood rewrite <RULES.blood> --json` or `--pass` output,
+/// requiring a JSON array `"files"` field and (when `expected_to` is set) confirming
+/// either matching string `"to"` or matching string `"migration"` path (Blood 0.0.30 rule-file schema).
+pub fn parse_rewrite_rule_json(stdout: str, expected_to: Option<str>, expected_migration: Option<str>) -> Result<(u64, u64), str> {
+    match parse_rewrite_rule_json_with_files(stdout, expected_to, expected_migration) {
+        Result.Ok((fl, nl, _)) => Result.Ok((fl, nl))
+        Result.Err(e) => Result.Err(e)
+    }
+}
+
+/// Matches ONLY anchored Blood 0.0.30 `drop_batches.blood` custom-plan preservation refusal
+/// templates at BOTH start and end (rejecting operational/unverified errors and arbitrary suffixes).
+priv fn is_drop_batches_preserved_reason(msg: str) -> bool {
+    let lm = std.text.ascii_lower_str(msg.trim())
+    if lm.is_empty() { return false }
+    if lm.starts_with("batch `") {
+        return lm.ends_with("` uses `.early`, which has no inferred equivalent; remove `batches:` manually")
+            || lm.ends_with("` uses `.group`, which has no inferred equivalent; remove `batches:` manually")
+            || lm.ends_with("` has an empty `include:` list; remove `batches:` manually")
+            || (lm.contains("` is marked `.test` but matches non-test file `") && lm.ends_with("`; rename it to a canonical test filename or remove `batches:` manually"))
+            || (lm.contains("` mixes production and canonical test file `") && lm.ends_with("` without `.test`; dropping `batches:` moves test files into the inferred `.test` batch"))
+            || (lm.contains("` uses `marks: [.leaf]` without `.test` on canonical test file `") && lm.ends_with("`; ordinary builds currently load it, and dropping `batches:` moves it into the inferred `.test` batch (verify with `blood build` that no production or downstream code references it, then remove `batches:` manually)"))
+            || lm.ends_with("` uses `marks: [.leaf]` on non-test files; verify no caller relies on `.leaf` isolation and remove `batches:` manually")
+            || lm.ends_with("` uses `marks: [.leaf]` and claims no loaded files; remove `batches:` manually")
+            || (lm.contains("` includes canonical test file `") && lm.ends_with("` in a non-`.test` batch; dropping `batches:` moves it into the inferred `.test` batch"))
+            || lm.ends_with("` would change whether its batch name is `std` (affecting the default `std` namespace); remove `batches:` manually")
+    }
+    if lm.starts_with("test batch `") {
+        return lm.contains("` has `exclude:` pattern `")
+            && lm.ends_with("` matching no current files; verify it is obsolete and remove `batches:` manually")
+    }
+    if lm.starts_with("dropping `batches:` would load non-utf-8 source path `") {
+        return lm.ends_with("`; add it to `unloaded:` or remove `batches:` manually")
+    }
+    if lm.starts_with("manifest declares ") {
+        return lm.contains(" production batches; dropping `batches:` merges them into one batch")
+            && lm.ends_with(" (move any batch-name ordering or dag checks to subpackages or path rules, then remove `batches:` manually)")
+    }
+    if lm.starts_with("`exclude:` pattern `") {
+        return lm.ends_with("` matches no current files and is not a canonical test pattern; verify it is obsolete and remove `batches:` manually")
+            || (lm.contains("` omits ") && lm.ends_with("`; move it to `unloaded:` before removing `batches:`"))
+    }
+    if lm.starts_with("`batches:` omits sibling file `") {
+        return lm.ends_with("` (not listed in `unloaded:`); add it to `unloaded:` or remove `batches:` manually")
+    }
+    if lm.starts_with("`batches:` selects `") {
+        return lm.ends_with("` differently from the inferred default; remove `batches:` manually")
+    }
+    lm == "`batches:` contains or ends with a comment that would be dropped; move or remove the comment, then re-run"
+        || lm == "root `package.blood` is not listed in `workspace.blood` `members` and declares non-empty `batches:`; remove `batches:` manually"
+}
+
+/// Returns true ONLY when `drop-batches` exited 1 with the exact structured JSON payload
+/// indicating an intentionally preserved custom batch plan (`ok: false`, `pass: "drop-batches"`,
+/// `files` array, no `error` field, and non-empty `blocked` array of objects whose entries each
+/// explicitly report a Blood 0.0.30 custom-plan preservation refusal, rejecting operational errors).
+pub fn is_drop_batches_preserved_custom_plan(stdout: str) -> bool {
+    let parsed_count: u64 = 0
+    let matched = false
+    for line in stdout.lines() {
+        let t: view str = line.trim_view()
+        if !t.starts_with("{") { continue }
+        parsed_count += 1
+        if parsed_count > 1 { return false }
+        let tree_res: Result<transfusion.json_strict.JsonTree, transfusion.json_strict.JsonError> = try transfusion.json_strict.parse_strict_json(t.to_owned())
+        let Result.Ok(tree) = tree_res else { return false }
+        let ok_false = match j_obj_field(tree, tree.root, "ok") {
+            .Some(oi) => match tree.nodes[oi] { .Bool { value } => !value, _ => false }
+            .None => false
+        }
+        let pass_ok = match j_obj_field(tree, tree.root, "pass") {
+            .Some(pi) => match tree.nodes[pi] { .Str { value } => value == "drop-batches", _ => false }
+            .None => false
+        }
+        let files_is_arr = match j_obj_field(tree, tree.root, "files") {
+            .Some(fi) => (tree.nodes[fi]) is .Array { .. }
+            .None => false
+        }
+        let has_error = (j_obj_field(tree, tree.root, "error")) is .Some(_)
+        let blocked_valid = match j_obj_field(tree, tree.root, "blocked") {
+            .Some(bi) => match tree.nodes[bi] {
+                .Array { start, len } => {
+                    if len == 0 {
+                        false
+                    } else {
+                        for idx in 0u64..len {
+                            let item_idx = tree.items[start + idx]
+                            if !((tree.nodes[item_idx]) is .Object { .. }) {
+                                break false
+                            }
+                            let sym_ok = match j_obj_field(tree, item_idx, "symbol") {
+                                .Some(si) => match tree.nodes[si] {
+                                    .Str { value } => value == "batches"
+                                    _ => false
+                                }
+                                .None => false
+                            }
+                            let msg_opt: Option<str> = match j_obj_field(tree, item_idx, "message") {
+                                .Some(mi) => match tree.nodes[mi] { .Str { value } => .Some(value.clone()), _ => .None }
+                                .None => match j_obj_field(tree, item_idx, "reason") {
+                                    .Some(ri) => match tree.nodes[ri] { .Str { value } => .Some(value.clone()), _ => .None }
+                                    .None => .None
+                                }
+                            }
+                            let msg_ok = match msg_opt {
+                                .Some(m) => is_drop_batches_preserved_reason(m)
+                                .None => false
+                            }
+                            if !sym_ok || !msg_ok {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+                _ => false
+            }
+            .None => false
+        }
+        matched = ok_false && pass_ok && files_is_arr && !has_error && blocked_valid
+    }
+    parsed_count == 1 && matched
+}
+
+priv fn alloc_private_scratch_dir(canon_base: str, prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    for attempt in 0u64..64u64 {
+        let cand = std.path.join(canon_base, "${prefix}-${ts}-${attempt}")
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(cand, 448u32)
+        match mk {
+            Result.Ok(()) => return Result.Ok(cand)
+            Result.Err(e) => {
+                if e.kind == .Exists { continue }
+                return Result.Err("failed to create private scratch dir ${cand}: ${transfusion.util.fmt_io_err(e)}")
+            }
+        }
+    }
+    Result.Err("exhausted scratch directory allocation attempts under ${canon_base}")
+}
+
+priv fn cleanup_scratch_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+    match rm {
+        Result.Ok(()) => Result.Ok(())
+        Result.Err(e) => Result.Err("failed to remove scratch dir ${dir}: ${transfusion.util.fmt_io_err(e)}")
+    }
+}
+
+priv fn append_cleanup_err(err: RewriteErr, cl_res: Result<(), str>) -> RewriteErr {
+    match cl_res {
+        Result.Ok(()) => err
+        Result.Err(cm) => RewriteErr { stdout: err.stdout.clone(), stderr: err.stderr.clone(), msg: "${err.msg}; ${cm}" }
+    }
+}
+
+priv fn run_rewrite_rules_dir(
+    req: RewriteReq,
+    apply: bool,
+    db_path: str,
+    scratch_parent: str,
+) -> Result<(u64, str), RewriteErr> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(mdir) = req.migrations_dir else {
+        return Result.Err(rw_err_streams("{\"ok\":false,\"error\":\"read_failed\",\"message\":\"no bundled migrations directory found; pass --migrations-dir <PATH>\"}", "", "no bundled migrations directory found"))
+    }
+    let files = match transfusion.workspace_env.select_migration_rule_files(mdir, req.from_ver, req.to_ver) {
+        Result.Ok(fs) => fs
+        Result.Err(m) => return Result.Err(rw_err_streams("{\"ok\":false,\"error\":\"read_failed\",\"message\":\"${m}\"}", "", m))
+    }
+    if files.len() == 0 {
+        return Result.Ok((0, "ok rules=0 files=0 notes=0 to=${req.to_ver}"))
+    }
+    let rules_scratch = match alloc_private_scratch_dir(scratch_parent, "tf-rules") {
+        Result.Ok(d) => d
+        Result.Err(m) => return Result.Err(rw_err_msg(m))
+    }
+    let cur_from = req.from_ver.clone()
+    let total_files: u64 = 0
+    let total_notes: u64 = 0
+    let steps: u64 = 0
+    let timeout_ns: u64 = if apply { 120_000_000_000 } else { 60_000_000_000 }
+    for entry in files {
+        steps += 1
+        let ver = entry.0
+        let rule_bytes = entry.2
+        // Stage the O_NOFOLLOW-validated bytes into a private 0600 scratch file to eliminate TOCTOU.
+        let staged_rule = std.path.join(rules_scratch, "to-${ver}.blood")
+        let sw: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(staged_rule, rule_bytes.view_of(), .Some(384u32))
+        if (sw) is Result.Err(e) {
+            return Result.Err(append_cleanup_err(rw_err_msg("failed to stage validated migration rule ${ver}: ${transfusion.util.fmt_io_err(e)}"), cleanup_scratch_dir(rules_scratch)))
+        }
+        let rw_args: Vec<str> = ["rewrite", staged_rule.clone(), "--from", cur_from.clone(), "--db", db_path.clone()]
+        if apply {
+            rw_args.push("--apply")
+            rw_args.push("--allow-dirty")
+        }
+        rw_args.push("--json")
+        let rw_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(req.blood_bin, rw_args.view_of(), req.repo_canon, timeout_ns, req.env_cfg)
+        let Result.Ok(out) = rw_res else {
+            return Result.Err(append_cleanup_err(rw_err_msg("blood rewrite spawn failed for hop ${ver}"), cleanup_scratch_dir(rules_scratch)))
+        }
+        if out.timed_out || out.stdout_truncated || out.stderr_truncated {
+            return Result.Err(append_cleanup_err(rw_err_msg("blood rewrite timed out or output truncated on hop ${ver}"), cleanup_scratch_dir(rules_scratch)))
+        }
+        if out.exit_code != .Some(0) {
+            return Result.Err(append_cleanup_err(rw_err_streams(out.stdout, out.stderr, "blood rewrite exited nonzero on hop ${ver}"), cleanup_scratch_dir(rules_scratch)))
+        }
+        match parse_rewrite_rule_json(out.stdout, .Some(ver.clone()), .Some(staged_rule)) {
+            Result.Ok((fl, nl)) => {
+                total_files += fl
+                total_notes += nl
+                cur_from = ver.clone()
+            }
+            Result.Err(m) => {
+                return Result.Err(append_cleanup_err(rw_err_streams(out.stdout, out.stderr, m), cleanup_scratch_dir(rules_scratch)))
+            }
+        }
+    }
+    if (cleanup_scratch_dir(rules_scratch)) is Result.Err(cm) {
+        return Result.Err(rw_err_msg(cm))
+    }
+    Result.Ok((steps, "ok rules=${steps} files=${total_files} notes=${total_notes} to=${req.to_ver}"))
+}
+
+/// Runs idempotent built-in `blood rewrite --pass` syntax passes for legacy `< 0.0.24` upgrades.
+/// Propagates ALL spawn, timeout, truncation, malformed JSON, and nonzero exit failures
+/// (including `drop-batches`, accepting ONLY its exact structured preserved-custom-plan response).
+/// Returns `(edited_passes, edited_files, [(pass_name, file_path), ...])`.
+priv fn run_legacy_syntax_passes(
+    req: RewriteReq,
+    apply: bool,
+    db_path: str,
+) -> Result<(u64, u64, Vec<(str, str)>), RewriteErr> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let passes = transfusion.packs.legacy_syntax_passes_for(req.from_ver, req.to_ver)
+    let edited_passes: u64 = 0
+    let edited_files: u64 = 0
+    let file_edits: Vec<(str, str)> = []
+    let timeout_ns: u64 = if apply { 60_000_000_000 } else { 30_000_000_000 }
+    for pass in passes {
+        let args: Vec<str> = ["rewrite", "--pass", pass.clone(), "--db", db_path.clone()]
+        if apply {
+            args.push("--apply")
+            args.push("--allow-dirty")
+        }
+        args.push("--json")
+        let res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(req.blood_bin, args.view_of(), req.repo_canon, timeout_ns, req.env_cfg)
+        let Result.Ok(out) = res else {
+            return Result.Err(rw_err_msg("blood rewrite --pass ${pass} spawn failed"))
+        }
+        if out.timed_out || out.stdout_truncated || out.stderr_truncated {
+            return Result.Err(rw_err_msg("blood rewrite --pass ${pass} timed out or output truncated"))
+        }
+        if out.exit_code != .Some(0) {
+            return Result.Err(rw_err_streams(out.stdout, out.stderr, "blood rewrite --pass ${pass} failed"))
+        }
+        match parse_rewrite_rule_json_with_files(out.stdout, .None, .None) {
+            Result.Ok((fl, _, fps)) => {
+                if fl > 0 {
+                    edited_passes += 1
+                    edited_files += fl
+                    for fp in fps { file_edits.push((pass.clone(), fp.clone())) }
+                }
+            }
+            Result.Err(m) => return Result.Err(rw_err_streams(out.stdout, out.stderr, m))
+        }
+    }
+    if transfusion.packs.needs_drop_batches_pass(req.from_ver, req.to_ver) {
+        let bargs: Vec<str> = ["rewrite", "--pass", "drop-batches", "--db", db_path.clone()]
+        if apply {
+            bargs.push("--apply")
+            bargs.push("--allow-dirty")
+        }
+        bargs.push("--json")
+        let bres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(req.blood_bin, bargs.view_of(), req.repo_canon, timeout_ns, req.env_cfg)
+        let bout = match bres {
+            Result.Ok(o) => o
+            Result.Err(e) => return Result.Err(rw_err_msg("blood rewrite --pass drop-batches spawn failed: ${transfusion.util.fmt_io_err(e)}"))
+        }
+        if bout.timed_out || bout.stdout_truncated || bout.stderr_truncated {
+            return Result.Err(rw_err_msg("blood rewrite --pass drop-batches timed out or output truncated"))
+        }
+        if bout.exit_code == .Some(0) {
+            match parse_rewrite_rule_json_with_files(bout.stdout, .None, .None) {
+                Result.Ok((fl, _, fps)) => {
+                    if fl > 0 {
+                        edited_passes += 1
+                        edited_files += fl
+                        for fp in fps { file_edits.push(("drop-batches", fp.clone())) }
+                    }
+                }
+                Result.Err(m) => return Result.Err(rw_err_streams(bout.stdout, bout.stderr, m))
+            }
+        } else if bout.exit_code == .Some(1) && is_drop_batches_preserved_custom_plan(bout.stdout) {
+            // Custom non-equivalent batch plan intentionally preserved by drop-batches.
+        } else {
+            return Result.Err(rw_err_streams(bout.stdout, bout.stderr, "blood rewrite --pass drop-batches failed"))
+        }
+    }
+    Result.Ok((edited_passes, edited_files, file_edits))
+}
+
+priv fn is_strict_semver(v: str) -> bool {
+    (try transfusion.packs.parse_semver_tuple(v)) is Result.Ok(_)
+}
+
+/// Evaluates whether a rewrite JSON hop has strict semver tokens, matches expected `from`,
+/// avoids overshoot, and strictly advances toward `target_ver` when stopped at a bridge release.
+pub fn evaluate_rewrite_hop(info: RewriteJsonInfo, cur_from: str, target_ver: str) -> Result<Option<str>, str> {
+    if !info.ok {
+        return Result.Err("blood rewrite reported ok=false")
+    }
+    if info.blocked_len > 0 {
+        return Result.Err("blood rewrite reported ${info.blocked_len} blocked move(s)")
+    }
+    if !is_strict_semver(cur_from) || !is_strict_semver(target_ver) || !is_strict_semver(info.to) {
+        return Result.Err("blood rewrite returned non-semver version token")
+    }
+    if (info.from) is .Some(f) {
+        if !is_strict_semver(f) || f != cur_from {
+            return Result.Err("blood rewrite JSON from mismatch: expected ${cur_from}, got ${f}")
+        }
+    }
+    let eff_to = info.to.clone()
+    if transfusion.packs.compare_semver(eff_to, target_ver) > 0 {
+        return Result.Err("blood rewrite overshot target ${target_ver} (got ${eff_to})")
+    }
+    if (info.requested_to) is .Some(req_to) {
+        if !is_strict_semver(req_to) || req_to != target_ver {
+            return Result.Err("blood rewrite requested_to mismatch: expected ${target_ver}, got ${req_to}")
+        }
+        if eff_to != req_to {
+            if transfusion.packs.compare_semver(eff_to, cur_from) <= 0 {
+                return Result.Err("blood rewrite bridge did not advance from ${cur_from} (got ${eff_to})")
+            }
+            return Result.Ok(.Some(eff_to))
+        }
+        return Result.Ok(.None)
+    }
+    if eff_to != target_ver {
+        return Result.Err("blood rewrite stopped at ${eff_to} without reaching ${target_ver}")
+    }
+    Result.Ok(.None)
+}
+
+priv fn run_rewrite_bridge(req: RewriteReq) -> Result<(u64, str, Vec<(str, str)>), RewriteErr> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let canon_base = match req.scratch_parent {
+        .Some(sp) => sp.clone()
+        .None => {
+            let tmp_root = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            match validate_root_not_inside_repo(req.repo_canon, tmp_root, "TMPDIR scratch root", true) {
+                Result.Ok(c) => c
+                Result.Err(m) => return Result.Err(rw_err_msg(m))
+            }
+        }
+    }
+    let scratch_root = match alloc_private_scratch_dir(canon_base, "bm-rewrite-db") {
+        Result.Ok(d) => d
+        Result.Err(m) => return Result.Err(rw_err_msg(m))
+    }
+    if (validate_root_not_inside_repo(req.repo_canon, scratch_root, "rewrite scratch directory", false)) is Result.Err(m) {
+        return Result.Err(append_cleanup_err(rw_err_msg(m), cleanup_scratch_dir(scratch_root)))
+    }
+    if (req.real_repo_canon) is .Some(real_rc) {
+        if (validate_root_not_inside_repo(real_rc, scratch_root, "rewrite scratch directory", false)) is Result.Err(m) {
+            return Result.Err(append_cleanup_err(rw_err_msg(m), cleanup_scratch_dir(scratch_root)))
+        }
+    }
+    if req.migrations_mode == "missing" {
+        return Result.Err(append_cleanup_err(rw_err_streams("{\"ok\":false,\"error\":\"read_failed\",\"message\":\"no bundled migrations directory found; pass --migrations-dir <PATH>\"}", "", "no bundled migrations directory found"), cleanup_scratch_dir(scratch_root)))
+    }
+    let db_path = std.path.join(scratch_root, "db")
+    let mk_db: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(db_path)
+    if (mk_db) is Result.Err(e) {
+        return Result.Err(append_cleanup_err(rw_err_msg("failed to create rewrite scratch --db: ${transfusion.util.fmt_io_err(e)}"), cleanup_scratch_dir(scratch_root)))
+    }
+    let (base_iters, base_detail) = if req.migrations_mode == "rules_dir" {
+        match run_rewrite_rules_dir(req, true, db_path, scratch_root) {
+            Result.Ok(v) => v
+            Result.Err(m) => return Result.Err(append_cleanup_err(m, cleanup_scratch_dir(scratch_root)))
+        }
+    } else {
+        let rw_iters: u64 = 0
+        let cur_from = req.from_ver.clone()
+        let done_res: Option<(u64, str)> = .None
+        while rw_iters < MAX_REWRITE_ITERS {
+            rw_iters += 1
+            let rw_args: Vec<str> = ["rewrite", "--to", req.to_ver.clone(), "--from", cur_from.clone(), "--db", db_path.clone(), "--apply", "--allow-dirty", "--json"]
+            let rw_res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(req.blood_bin, rw_args.view_of(), req.repo_canon, 120_000_000_000, req.env_cfg)
+            let Result.Ok(out) = rw_res else {
+                return Result.Err(append_cleanup_err(rw_err_msg("blood rewrite spawn failed"), cleanup_scratch_dir(scratch_root)))
+            }
+            if out.timed_out || out.stdout_truncated || out.stderr_truncated {
+                return Result.Err(append_cleanup_err(rw_err_msg("blood rewrite timed out or output truncated"), cleanup_scratch_dir(scratch_root)))
+            }
+            if out.exit_code != .Some(0) {
+                return Result.Err(append_cleanup_err(rw_err_streams(out.stdout, out.stderr, "blood rewrite exited nonzero"), cleanup_scratch_dir(scratch_root)))
+            }
+            let info = match parse_rewrite_json(out.stdout) {
+                Result.Ok(v) => v
+                Result.Err(m) => return Result.Err(append_cleanup_err(rw_err_streams(out.stdout, out.stderr, m), cleanup_scratch_dir(scratch_root)))
+            }
+            match evaluate_rewrite_hop(info, cur_from, req.to_ver) {
+                Result.Ok(.None) => {
+                    done_res = .Some((rw_iters, "ok files=${info.files_len} notes=${info.notes_len}"))
+                    break
+                }
+                Result.Ok(.Some(next_from)) => { cur_from = next_from }
+                Result.Err(m) => return Result.Err(append_cleanup_err(rw_err_streams(out.stdout, out.stderr, m), cleanup_scratch_dir(scratch_root)))
+            }
+        }
+        let .Some(res_pair) = done_res else {
+            return Result.Err(append_cleanup_err(rw_err_msg("blood rewrite bridge exceeded ${MAX_REWRITE_ITERS} iterations without reaching ${req.to_ver}"), cleanup_scratch_dir(scratch_root)))
+        }
+        res_pair
+    }
+    let final_res: Result<(u64, str, Vec<(str, str)>), RewriteErr> = match run_legacy_syntax_passes(req, true, db_path) {
+        Result.Ok((lp, lf, ledits)) => {
+            if lp > 0 {
+                Result.Ok((base_iters + lp, "${base_detail} legacy_passes=${lp} legacy_files=${lf}", ledits))
+            } else {
+                Result.Ok((base_iters, base_detail, ledits))
+            }
+        }
+        Result.Err(m) => Result.Err(m)
+    }
+    let cl_res = cleanup_scratch_dir(scratch_root)
+    match final_res {
+        Result.Ok(v) => match cl_res {
+            Result.Ok(()) => Result.Ok(v)
+            Result.Err(cm) => Result.Err(rw_err_msg(cm))
+        }
+        Result.Err(e) => Result.Err(append_cleanup_err(e, cl_res))
+    }
+}
+
+priv fn prepare_ratchet_baseline(
+    repo_canon: str,
+    entry_opt: Option<transfusion.manifest_ast.StrSpan>,
+    explicit_old: Option<str>,
+    from_ver: str,
+    env_cfg: transfusion.util.BloodEnvConfig,
+) -> Result<(std.r#test.TempDir, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(ent) = entry_opt else {
+        return Result.Err("root manifest has no entry: field for requested --ratchet")
+    }
+    let ob = match discover_old_blood(explicit_old, from_ver) {
+        Result.Ok(b) => b
+        Result.Err(m) => return Result.Err(m)
+    }
+    let mk_td: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-ratchet")
+    let td = match move mk_td {
+        Result.Ok(d) => d
+        Result.Err(e) => return Result.Err("failed to allocate ratchet temp dir: ${transfusion.util.fmt_io_err(e)}")
+    }
+    // Scrub BLOOD_STD_STORE, BLOODX_*, and BLOOD_DB so the older baseline compiler runs cleanly.
+    let old_env_cfg = transfusion.util.BloodEnvConfig {
+        offline: env_cfg.offline,
+        allow_local_git: env_cfg.allow_local_git,
+        std_store: .None,
+        unset_std_store: true,
+        bloodx_mode: .None,
+        bloodx_fork_std_store: .None,
+        scrub_bloodx: true,
+        unset_blood_db: true,
+    }
+    let obp = std.path.join(std.r#test.TempDir.path(td), "old_bin")
+    match build_binary_scratch(BuildReq { repo_canon: repo_canon.clone(), blood: ob, entry: ent.value.clone(), out_path: obp.clone(), env_cfg: old_env_cfg }) {
+        Result.Ok(_) => Result.Ok((move td, obp))
+        Result.Err(m) => {
+            std.r#test.TempDir.close_quiet(move td)
+            Result.Err("baseline blood ${from_ver} build failed: ${m}")
+        }
+    }
+}
+
+priv fn close_opt_td(move opt: Option<(std.r#test.TempDir, str)>) needs { std.sys.Fs } {
+    match move opt {
+        .Some((td, _)) => std.r#test.TempDir.close_quiet(move td)
+        .None => {}
+    }
+}
+
+priv fn base_report(cmd: str, repo: str, manifest_kind: str) -> transfusion.card.UpgradeReport {
+    transfusion.card.UpgradeReport {
+        schema_version: 1,
+        command: cmd.clone(),
+        ok: false,
+        migration_ok: false,
+        failed_stage: .None,
+        rollback_status: "not_needed",
+        status: "failed",
+        repo: repo.clone(),
+        from: .None,
+        to: .None,
+        blood: .None,
+        toolchain_variant: .None,
+        manifest_kind: manifest_kind.clone(),
+        workspace_inventory: .None,
+        stages: [],
+        planned_edits: [],
+        rewrite_iterations: 0,
+        rewrite_summary: .None,
+        check_ok: .None,
+        lint_ok: .None,
+        lint_errors: 0,
+        lint_warnings: 0,
+        tests_ok: .None,
+        rolled_back: false,
+        rollback_errors: [],
+        journal_path: .None,
+        behavior_alerts: [],
+        fix_packets: [],
+        ratchet: .None,
+    }
+}
+
+priv fn collect_unique_alerts(
+    from_ver: str,
+    to_ver: str,
+    snaps: [ManifestSnapshot],
+) -> Vec<transfusion.packs.BehaviorAlert> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<transfusion.packs.BehaviorAlert> = []
+    for s in snaps {
+        let al = transfusion.packs.evaluate_alerts(from_ver, to_ver, s.ast)
+        for a in al {
+            if seen.insert(a.id.clone()) {
+                out.push(a.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Runs `blood pkg update` without `--db` (`pkg` opens no compiler store in Blood 0.0.30).
+priv fn run_pkg_update_scratch(
+    repo_canon: str,
+    blood_bin: str,
+    env_cfg: transfusion.util.BloodEnvConfig,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let pargs: Vec<str> = ["pkg", "update"]
+    if env_cfg.offline { pargs.push("--offline") }
+    let pres: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(blood_bin, pargs.view_of(), repo_canon, 180_000_000_000, env_cfg)
+    match pres {
+        Result.Ok(out) => {
+            if out.exit_code == .Some(0) && !out.timed_out {
+                Result.Ok(())
+            } else {
+                Result.Err("${out.stdout.trim()} ${out.stderr.trim()}".trim())
+            }
+        }
+        Result.Err(e) => Result.Err(transfusion.util.fmt_io_err(e))
+    }
+}
+
+priv fn short_sha(s: str) -> str {
+    if s.len() > 8 {
+        let v: view str = s[0..8]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn build_local_git_dep_summary(inv: transfusion.workspace_env.WorkspaceInventory) -> str {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for d in inv.local_git_deps {
+        if seen.insert(d.name.clone()) {
+            names.push(d.name.clone())
+        }
+    }
+    names.sort()
+    std.text.join(names, ", ")
+}
+
+priv fn make_local_git_policy_packet(
+    cmd_name: str,
+    inv: transfusion.workspace_env.WorkspaceInventory,
+) -> transfusion.fix_packets.FixPacket {
+    let dep_list = build_local_git_dep_summary(inv)
+    let stale_note = if inv.stale_pin_count > 0 {
+        " (${inv.stale_pin_count} stale pin(s) detected; also consider --refresh-pins)"
+    } else {
+        ""
+    }
+    let msg = "workspace uses ${inv.local_git_count} local file:// Git dependency edge(s) [${dep_list}] without --allow-local-git${stale_note}"
+    let sug = if inv.stale_pin_count > 0 {
+        "Re-run with --allow-local-git (sets BLOOD_PKG_ALLOW_LOCAL=1) and --refresh-pins to update stale local Git pins."
+    } else {
+        "Re-run with --allow-local-git (sets BLOOD_PKG_ALLOW_LOCAL=1) to permit local file:// Git dependencies."
+    }
+    transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+        category: "local_git_policy",
+        code: "local_git_disallowed",
+        file: .None,
+        message: msg,
+        rule: "local_git_dependency_policy",
+        suggestion: sug,
+        verify_cmd: "transfusion ${cmd_name} . --allow-local-git",
+    })
+}
+
+priv fn make_pkg_update_packet(
+    repo_name: str,
+    pmsg: str,
+    inv: transfusion.workspace_env.WorkspaceInventory,
+    refresh_pins: bool,
+    variant: Option<str>,
+) -> transfusion.fix_packets.FixPacket {
+    let lower = std.text.ascii_lower_str(pmsg)
+    if (transfusion.fix_packets.extract_authority_cap_hint(pmsg)) is .Some(auth_hint) {
+        return transfusion.fix_packets.FixPacket {
+            schema_version: transfusion.fix_packets.SCHEMA_VERSION,
+            packet_id: transfusion.fix_packets.compute_packet_id("cap_widening_required", "cap_widening_required", .None, .None, pmsg),
+            category: "cap_widening_required",
+            code: "cap_widening_required",
+            file: .None,
+            line: .None,
+            col: .None,
+            message: pmsg.clone(),
+            rule: "manifest_cap_monotonicity",
+            suggestion: auth_hint,
+            cap_impact: "widening",
+            verify_cmd: "transfusion up . --allow-cap-widening",
+        }
+    }
+    if lower.contains("blood_pkg_allow_local") || lower.contains("local git url") {
+        return transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "local_git_policy",
+            code: "local_git_disallowed",
+            file: .None,
+            message: pmsg.clone(),
+            rule: "local_git_dependency_policy",
+            suggestion: "Re-run with --allow-local-git (sets BLOOD_PKG_ALLOW_LOCAL=1) to permit local file:// Git dependencies.",
+            verify_cmd: "transfusion up . --allow-local-git",
+        })
+    }
+    if inv.stale_pin_count > 0 && !refresh_pins {
+        return transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "pkg_update",
+            code: "pkg_update_failed",
+            file: .None,
+            message: pmsg.clone(),
+            rule: "stale_local_git_pins",
+            suggestion: "Detected ${inv.stale_pin_count} stale local Git pin(s); re-run with --refresh-pins (and --allow-local-git) to update member rev pins before pkg update.",
+            verify_cmd: "transfusion up . --allow-local-git --refresh-pins",
+        })
+    }
+    let d = transfusion.fleet_diag.Diagnostic {
+        repo: repo_name.clone(),
+        code: "pkg_update_failed",
+        file: .None,
+        line: .None,
+        message: if pmsg.is_empty() { "blood pkg update failed" } else { pmsg.clone() },
+        raw: pmsg.clone(),
+    }
+    transfusion.fix_packets.from_diagnostic_with_variant(d, variant)
+}
+
+priv fn manifest_pairs_from_snaps(snaps: [ManifestSnapshot]) -> Vec<(str, transfusion.manifest_ast.ManifestAst)> {
+    let out: Vec<(str, transfusion.manifest_ast.ManifestAst)> = []
+    for s in snaps {
+        out.push((s.path.clone(), s.ast.clone()))
+    }
+    out
+}
+
+priv fn rel_path_under(base: str, abs: str) -> str {
+    let pref = if base.ends_with("/") { base.clone() } else { "${base}/" }
+    if abs.starts_with(pref) {
+        let v: view str = abs[pref.len()..abs.len()]
+        v.to_owned()
+    } else {
+        transfusion.util.path_file_name(abs)
+    }
+}
+
+priv fn workspace_needs_pkg_update(repo_canon: str, snaps: [ManifestSnapshot]) -> bool needs { std.sys.Fs } {
+    if transfusion.util.is_regular_nofollow(std.path.join(repo_canon, "package.lock")) {
+        return true
+    }
+    for s in snaps {
+        if manifest_has_external_deps(s.ast) { return true }
+    }
+    false
+}
+
+priv fn find_snap(snaps: [ManifestSnapshot], path: str) -> Option<ManifestSnapshot> {
+    for s in snaps {
+        if s.path == path { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Re-discovers ALL workspace manifests dynamically after subprocesses and enforces monotonicity.
+priv fn verify_workspace_monotonicity_dynamic(
+    repo_canon: str,
+    pre_snaps: [ManifestSnapshot],
+    allow_cap_widening: bool,
+) -> Result<(), (str, transfusion.manifest_ast.CapWidening)> needs { std.sys.Fs } {
+    if allow_cap_widening {
+        return Result.Ok(())
+    }
+    let post_root_res: Result<RootManifestInfo, transfusion.util.MsgError> = try read_root_manifest(repo_canon)
+    let Result.Ok(post_root) = post_root_res else {
+        return Result.Err((repo_canon.clone(), transfusion.manifest_ast.CapWidening { target: "manifest", field: "parse", added: "root manifest unreadable after subprocess" }))
+    }
+    let post_snaps_res: Result<Vec<ManifestSnapshot>, transfusion.util.MsgError> = try load_all_manifests(repo_canon, post_root)
+    let Result.Ok(post_snaps) = post_snaps_res else {
+        return Result.Err((repo_canon.clone(), transfusion.manifest_ast.CapWidening { target: "manifest", field: "members", added: "member manifest invalid after subprocess" }))
+    }
+    for ps in post_snaps {
+        match find_snap(pre_snaps, ps.path) {
+            .Some(bs) => {
+                let ws = transfusion.manifest_ast.check_cap_monotonicity(bs.ast, ps.ast)
+                if ws.len() > 0 { return Result.Err((ps.path.clone(), ws[0].clone())) }
+            }
+            .None => {
+                // Newly added manifest post-tx: compare against explicit empty-ceiling baseline
+                // so omitting `caps` or `test_caps` is caught as widening.
+                let empty_ast = transfusion.manifest_ast.ManifestAst {
+                    kind: ps.ast.kind.clone(),
+                    name: .None,
+                    entry: .None,
+                    toolchain: .None,
+                    toolchain_count: 0,
+                    duplicate_toolchain: false,
+                    members: [],
+                    deps: [],
+                    test_deps: [],
+                    grants: [],
+                    root_caps: .Some([]),
+                    root_test_caps: .Some([]),
+                    root_span: ps.ast.root_span,
+                    comment_spans: [],
+                }
+                let ws = transfusion.manifest_ast.check_cap_monotonicity(empty_ast, ps.ast)
+                if ws.len() > 0 { return Result.Err((ps.path.clone(), ws[0].clone())) }
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn extra_dirs_from_snaps(repo_canon: str, snaps: [ManifestSnapshot]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let flavor = std.path.host_flavor()
+    for s in snaps {
+        let dir = transfusion.util.path_parent_or_dot(s.path)
+        if dir != repo_canon && seen.insert(dir.clone()) {
+            out.push(dir.clone())
+        }
+        if s.ast.kind != "Package" { continue }
+        let .Some(sd) = s.ast.src_dir else { continue }
+        let sv = sd.value.trim()
+        if sv.is_empty() || sv == "." { continue }
+        if sv.starts_with("/") {
+            return Result.Err("manifest ${s.path} declares absolute src path: ${sv}")
+        }
+        for seg in sv.split("/") {
+            if seg == ".." {
+                return Result.Err("manifest ${s.path} declares parent-traversal src path: ${sv}")
+            }
+        }
+        let rel_m = if dir == repo_canon { "" } else { rel_path_under(repo_canon, dir) }
+        let rel_src = if rel_m.is_empty() { sv.clone() } else { std.path.join(rel_m, sv) }
+        let cur = repo_canon.clone()
+        let deepest_existing = repo_canon.clone()
+        let rem_segs: Vec<str> = []
+        let missing_seen = false
+        for seg in rel_src.split("/") {
+            if seg.is_empty() || seg == "." { continue }
+            if missing_seen {
+                rem_segs.push(seg.clone())
+                continue
+            }
+            cur = std.path.join(cur, seg)
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cur)
+            match st_res {
+                Result.Ok(st) => {
+                    if st.kind == .Symlink {
+                        return Result.Err("manifest ${s.path} src path traverses symlink: ${rel_src}")
+                    }
+                    if st.kind != .Dir {
+                        return Result.Err("manifest ${s.path} src path is not a directory: ${rel_src}")
+                    }
+                    deepest_existing = cur.clone()
+                }
+                Result.Err(e) => {
+                    if e.kind == .NotFound {
+                        missing_seen = true
+                        rem_segs.push(seg.clone())
+                        continue
+                    }
+                    return Result.Err("failed to stat src path ${rel_src}: ${transfusion.util.fmt_io_err(e)}")
+                }
+            }
+        }
+        let canon_base = try { std.sys.Fs.resolve(deepest_existing)? } catch {
+            e => return Result.Err("failed to resolve src path ${rel_src}: ${transfusion.util.fmt_io_err(e)}")
+        }
+        let canon_src = canon_base
+        for rs in rem_segs {
+            canon_src = std.path.join(canon_src, rs)
+        }
+        if canon_src != repo_canon && !std.path.is_under_in(flavor, canon_src, repo_canon) {
+            return Result.Err("manifest ${s.path} src path escapes checkout root: ${sv}")
+        }
+        if canon_src != repo_canon && seen.insert(canon_src.clone()) {
+            out.push(canon_src)
+        }
+    }
+    out.sort()
+    Result.Ok(out)
+}
+
+priv fn manifest_paths_from_snaps(snaps: [ManifestSnapshot]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in snaps { out.push(s.path.clone()) }
+    out
+}
+
+priv fn source_roots_for_snaps(base_root: str, repo_canon: str, snaps: [ManifestSnapshot]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for s in snaps {
+        if s.ast.kind != "Package" { continue }
+        let m_dir = transfusion.util.path_parent_or_dot(s.path)
+        let rel_dir = if m_dir == repo_canon { "" } else { rel_path_under(repo_canon, m_dir) }
+        let base_m = if rel_dir.is_empty() { base_root.clone() } else { std.path.join(base_root, rel_dir) }
+        let src_root = match s.ast.src_dir {
+            .Some(sd) => {
+                let sv = sd.value.trim()
+                if sv.is_empty() || sv == "." {
+                    base_m
+                } else {
+                    std.path.join(base_m, sv)
+                }
+            }
+            .None => base_m
+        }
+        if seen.insert(src_root.clone()) {
+            out.push(src_root)
+        }
+    }
+    if out.len() == 0 {
+        out.push(base_root.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Validates that a candidate base root (`TMPDIR` or `BLOOD_PKG_CACHE`) is NOT inside `repo_canon`.
+/// Unlike a concrete scratch directory, a shared ancestor like `/tmp` is allowed when the repo itself
+/// lives under `/tmp/my-repo`; concrete scratch subdirectories are then checked for full disjointness.
+priv fn validate_root_not_inside_repo(repo_canon: str, candidate: str, label: str, allow_ancestor: bool) -> Result<str, str> needs { std.sys.Fs } {
+    if candidate.trim().is_empty() {
+        return Result.Err("${label} path is empty")
+    }
+    let flavor = std.path.host_flavor()
+    let probe = std.path.normalize(candidate)
+    let missing: Vec<str> = []
+    loop {
+        if transfusion.util.path_exists(probe) {
+            let pc = try { std.sys.Fs.resolve(probe)? } catch {
+                e => return Result.Err("failed to resolve ${label} (${probe}): ${transfusion.util.fmt_io_err(e)}")
+            }
+            let rebuilt = pc
+            let k = missing.len()
+            while k > 0 {
+                k -= 1
+                rebuilt = std.path.join(rebuilt, missing[k])
+            }
+            let inside_repo = rebuilt == repo_canon || std.path.is_under_in(flavor, rebuilt, repo_canon)
+            let encloses_repo = !allow_ancestor && std.path.is_under_in(flavor, repo_canon, rebuilt)
+            if inside_repo || encloses_repo {
+                return Result.Err("refusing ${label} inside or overlapping checkout root: ${rebuilt}")
+            }
+            return Result.Ok(rebuilt)
+        }
+        let parent = transfusion.util.path_parent_or_dot(probe)
+        if parent == probe {
+            return Result.Err("no existing ancestor for ${label}: ${candidate}")
+        }
+        missing.push(transfusion.util.path_file_name(probe))
+        probe = parent
+    }
+}
+
+/// Validates `TMPDIR` (or `/tmp`) and `BLOOD_PKG_CACHE` resolve outside `repo_canon` before `plan` preview,
+/// returning the canonical validated scratch base root.
+priv fn validate_plan_scratch_env(repo_canon: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp_root = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let canon_tmp = validate_root_not_inside_repo(repo_canon, tmp_root, "TMPDIR scratch root", true)?
+    if (std.sys.Env.var_non_empty("BLOOD_PKG_CACHE")) is .Some(pc) {
+        let _ = validate_root_not_inside_repo(repo_canon, pc, "BLOOD_PKG_CACHE", false)?
+    }
+    Result.Ok(canon_tmp)
+}
+
+priv fn cleanup_preview_scratch_dir(scratch_base: str, mut rep: transfusion.card.UpgradeReport) needs { std.sys.Fs } {
+    if (cleanup_scratch_dir(scratch_base)) is Result.Err(msg) {
+        rep.ok = false
+        rep.migration_ok = false
+        if (rep.failed_stage) is .None { rep.failed_stage = .Some("preview_cleanup") }
+        rep.status = "failed"
+        rep.stages.push(transfusion.card.StageResult { name: "preview_cleanup", status: "fail", duration_ms: 0, detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "preflight",
+            code: "preview_cleanup_failed",
+            file: .None,
+            message: msg,
+            rule: "preview_cleanup",
+            suggestion: "Check TMPDIR permissions and remove stale temporary preview directories.",
+            verify_cmd: "transfusion plan .",
+        }))
+    }
+}
+
+priv fn check_coupled_hash_pins_preflight(
+    snaps: [ManifestSnapshot],
+    url_to_head: Map<str, str>,
+    cmd_name: str,
+) -> Vec<transfusion.fix_packets.FixPacket> {
+    let out: Vec<transfusion.fix_packets.FixPacket> = []
+    for snap in snaps {
+        let coupled = transfusion.manifest_ast.find_coupled_git_hash_pins(snap.ast, url_to_head)
+        for cp in coupled {
+            let msg = "dependency '${cp.0}' couples rev '${short_sha(cp.1)}' with hash:; refusing to rewrite rev alone to '${short_sha(cp.2)}'"
+            out.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+                category: "local_git_policy",
+                code: "coupled_git_hash",
+                file: .Some(snap.path.clone()),
+                message: msg,
+                rule: "coupled_git_rev_hash",
+                suggestion: "Update both rev and hash manually in ${snap.path} before re-running.",
+                verify_cmd: "transfusion ${cmd_name} . --allow-local-git",
+            }))
+        }
+    }
+    out
+}
+
+priv fn has_refreshable_pin_edits(
+    snaps: [ManifestSnapshot],
+    url_to_head: Map<str, str>,
+) -> bool {
+    for snap in snaps {
+        let eds = transfusion.manifest_ast.edit_refresh_git_revs(snap.text, snap.ast, url_to_head)
+        if eds.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn write_plan_out_if_requested(out_file: Option<str>, rep: transfusion.card.UpgradeReport) needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    if (out_file) is .Some(out_p) {
+        let payload = "${transfusion.card.to_json(rep)}\n"
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(out_p, std.bytes.of_str(payload).view_of(), .Some(420u32))
+        if (wr) is Result.Err(e) {
+            fail transfusion.util.MsgError { msg: "failed to write plan ${out_p}: ${transfusion.util.fmt_io_err(e)}" }
+        }
+    }
+}
+
+/// Evaluates read-only upgrade plan for `opts.dir` without mutating repository files.
+pub fn run_plan(opts: PlanOptions) -> transfusion.card.UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if !transfusion.util.is_dir(opts.dir) {
+        fail transfusion.util.MsgError { msg: "directory does not exist: ${opts.dir}" }
+    }
+    let repo_canon = try { std.sys.Fs.resolve(opts.dir)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve ${opts.dir}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    if (opts.out_file) is .Some(op) {
+        let jroot = transfusion.tx_journal.journal_root_for(repo_canon)?
+        validate_output_paths(repo_canon, .Some(jroot), [op.clone()])?
+    }
+    let root = read_root_manifest(repo_canon)?
+    let all_snaps = load_all_manifests(repo_canon, root)?
+    let extra_dirs = match extra_dirs_from_snaps(repo_canon, all_snaps.view_of()) {
+        Result.Ok(d) => d
+        Result.Err(msg) => fail transfusion.util.MsgError { msg }
+    }
+    let (blood_bin, detected_ver) = discover_blood_in(opts.blood, opts.to_ver, repo_canon)
+    let target_opt: Option<str> = match opts.to_ver {
+        .Some(v) => .Some(v.clone())
+        .None => detected_ver.clone()
+    }
+    let req_blood_str = opts.blood.clone() ?? blood_bin.clone()
+    let eff_allow_local_git = opts.allow_local_git
+    let tc_info = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+        repo_canon: repo_canon.clone(),
+        requested_blood: req_blood_str,
+        resolved_blood: blood_bin.clone(),
+        version: detected_ver.clone(),
+        to_ver: target_opt.clone(),
+        explicit_std_store: opts.std_store.clone(),
+        explicit_migrations_dir: opts.migrations_dir.clone(),
+        offline: opts.offline,
+        allow_local_git: eff_allow_local_git,
+    })
+    let mpairs = manifest_pairs_from_snaps(all_snaps.view_of())
+    let inv_out = transfusion.workspace_env.collect_workspace_inventory_checked(
+        repo_canon,
+        root.kind,
+        mpairs.view_of(),
+        eff_allow_local_git,
+        tc_info,
+    )
+    let inv = inv_out.inventory
+    let url_to_head = inv_out.url_to_head
+    let repo_name = transfusion.util.path_file_name(repo_canon)
+    let rep = base_report("plan", repo_canon, root.kind)
+    rep.blood = if blood_bin.is_empty() { .None } else { .Some(blood_bin.clone()) }
+    rep.toolchain_variant = .Some(tc_info.variant.clone())
+    rep.workspace_inventory = .Some(inv.clone())
+    rep.to = target_opt.clone()
+
+    if (tc_info.wrapper_error) is .Some(werr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: werr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "wrapper_invalid", file: .None, message: werr.clone(), rule: "wrapper_doctor_validation", suggestion: "Fix the bloodx wrapper configuration or pass --blood <compiler> directly.", verify_cmd: "transfusion plan ." }))
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if (inv_out.lockfile_error) is .Some(lerr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: lerr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "lockfile_invalid", file: .Some("package.lock"), message: lerr.clone(), rule: "lockfile_parse", suggestion: "Fix or regenerate package.lock before planning an upgrade.", verify_cmd: "transfusion plan ." }))
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if inv_out.malformed_local_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for issue in inv_out.malformed_local_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_malformed", file: .Some(issue.0.clone()), message: issue.1.clone(), rule: "local_git_url_validation", suggestion: "Use a valid absolute path or file:/// URL without '..' segments or unsafe subpaths.", verify_cmd: "transfusion plan ." }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: inv_out.malformed_local_issues[0].1.clone() })
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+
+    let from_ver = match resolve_effective_from(repo_canon, root.ast.toolchain, opts.from_ver) {
+        Result.Ok(fv) => fv
+        Result.Err((err_status, err_msg)) => {
+            rep.status = err_status.clone()
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: err_msg.clone() })
+            let code = if err_status == "unpinned" { "manifest_unpinned" } else if err_status == "pin_mismatch" { "pin_mismatch" } else { "unsupported_target" }
+            let sug = if err_status == "unpinned" {
+                "Add toolchain: \"<X.Y.Z>\" to the root manifest or pass --from <X.Y.Z>."
+            } else {
+                "Pass a valid --from <X.Y.Z> matching the repository baseline."
+            }
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code, file: .Some(root.path.clone()), message: err_msg, rule: "manifest_toolchain_required", suggestion: sug, verify_cmd: "transfusion plan ." }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    rep.from = .Some(from_ver.clone())
+    let .Some(to_ver) = target_opt else {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: "target compiler not found" })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: "target compiler not found", rule: "compiler_discovery", suggestion: "Install the target Blood toolchain or pass --blood <PATH>.", verify_cmd: "transfusion plan ." }))
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    let tv_res: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(to_ver)
+    if (tv_res) is Result.Err(e) {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: e.msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: e.msg, rule: "semver_validation", suggestion: "Pass a valid numeric X.Y.Z target version to --to.", verify_cmd: "transfusion plan ." }))
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if (opts.to_ver) is .Some(req_to) {
+        if detected_ver != .Some(req_to.clone()) {
+            rep.status = "pin_mismatch"
+            rep.failed_stage = .Some("preflight")
+            let msg = "requested ${req_to} does not match discovered compiler"
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "pin_mismatch", file: .None, message: msg, rule: "compiler_version_match", suggestion: "Pass --blood pointing to a Blood ${req_to} compiler binary.", verify_cmd: "transfusion plan ." }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    if (opts.std_store) is .Some(es) {
+        if (transfusion.workspace_env.validate_std_store_dir(es)) is Result.Err(msg) {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "std_store_invalid", file: .None, message: msg, rule: "toolchain_std_store_pairing", suggestion: "Pass --std-store <PATH> pointing to a valid Blood std-store directory containing sysroot.k2.", verify_cmd: "transfusion plan ." }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    if transfusion.packs.compare_semver(to_ver, from_ver) < 0 {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        let msg = "downgrade ${from_ver} -> ${to_ver} is not supported"
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: msg, rule: "monotonic_upgrade_only", suggestion: "Target a Blood version greater than or equal to ${from_ver}.", verify_cmd: "transfusion plan ." }))
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    // Enforce local-git policy BEFORE same-version early return.
+    if inv.has_local_git && !eff_allow_local_git {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        let pkt = make_local_git_policy_packet("plan", inv)
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: pkt.message.clone() })
+        rep.fix_packets.push(pkt)
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if eff_allow_local_git && inv_out.probe_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for pi in inv_out.probe_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_probe_failed", file: .None, message: "dep '${pi.0}': ${pi.1}", rule: "local_git_head_resolution", suggestion: "Ensure each local Git dependency points to a valid Git repository root without symlink components.", verify_cmd: "transfusion plan . --allow-local-git" }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: inv_out.probe_issues[0].1.clone() })
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if opts.refresh_pins {
+        let coupled_pkts = check_coupled_hash_pins_preflight(all_snaps.view_of(), url_to_head, "plan")
+        if coupled_pkts.len() > 0 {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            for cp in coupled_pkts { rep.fix_packets.push(cp.clone()) }
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: coupled_pkts[0].message.clone() })
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    let same_ver = from_ver == to_ver && (root.ast.toolchain) is .Some(_)
+    let has_pin_updates = opts.refresh_pins && has_refreshable_pin_edits(all_snaps.view_of(), url_to_head)
+    if same_ver && !has_pin_updates {
+        rep.status = "already_current"
+        rep.ok = true
+        rep.migration_ok = true
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if !same_ver {
+        if tc_info.migrations_mode == "missing" {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            let msg = "no bundled or checkout migrations directory found for compiler ${blood_bin}"
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "migrations_missing", file: .None, message: msg, rule: "rewrite_migrations_dir", suggestion: "Pass --migrations-dir <PATH> pointing to a directory of to-X.Y.Z.blood release migration files.", verify_cmd: "transfusion plan . --migrations-dir <PATH>" }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+        if tc_info.migrations_mode == "rules_dir" {
+            if (tc_info.migrations_dir) is .Some(mdir) {
+                if (transfusion.workspace_env.select_migration_rule_files(mdir, from_ver, to_ver)) is Result.Err(merr) {
+                    rep.status = "failed"
+                    rep.failed_stage = .Some("preflight")
+                    rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: merr.clone() })
+                    rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "migrations_missing", file: .None, message: merr, rule: "rewrite_migrations_dir", suggestion: "Pass --migrations-dir <PATH> pointing to a directory containing to-X.Y.Z.blood migration files.", verify_cmd: "transfusion plan . --migrations-dir <PATH>" }))
+                    write_plan_out_if_requested(opts.out_file, rep)?
+                    return rep
+                }
+            }
+        }
+    }
+
+    let preview_manifest_updates: Vec<(str, str)> = []
+    for snap in all_snaps {
+        let edits: Vec<transfusion.manifest_ast.TextEdit> = []
+        let cand_summaries: Vec<transfusion.card.PlannedEditSummary> = []
+        if snap.path == root.path && !same_ver {
+            if (transfusion.manifest_ast.edit_set_toolchain(snap.text, snap.ast, to_ver)) is .Some(ed) {
+                cand_summaries.push(transfusion.card.PlannedEditSummary { path: snap.path.clone(), rule: ed.rule.clone(), summary: "toolchain: ${from_ver} -> ${to_ver}" })
+                edits.push(ed)
+            }
+        }
+        if !same_ver {
+            let (pack_edits, pack_rules) = transfusion.packs.plan_pack_manifest_edits(snap.text, snap.ast, from_ver, to_ver)
+            for i in 0u64..pack_edits.len() {
+                let pe = pack_edits[i]
+                let pr = pack_rules[i]
+                cand_summaries.push(transfusion.card.PlannedEditSummary { path: snap.path.clone(), rule: pr.id.clone(), summary: pr.rationale.clone() })
+                edits.push(pe.clone())
+            }
+        }
+        if opts.refresh_pins {
+            let pin_edits = transfusion.manifest_ast.edit_refresh_git_revs(snap.text, snap.ast, url_to_head)
+            for pe in pin_edits {
+                cand_summaries.push(transfusion.card.PlannedEditSummary {
+                    path: snap.path.clone(),
+                    rule: "refresh_git_pin",
+                    summary: "${pe.0}: ${short_sha(pe.1)} -> ${short_sha(pe.2)}",
+                })
+                edits.push(pe.3.clone())
+            }
+        }
+        if edits.len() > 0 {
+            let chk_opts = transfusion.manifest_ast.ApplyCheckOpts { allow_cap_widening: true, allow_git_rev_refresh: opts.refresh_pins }
+            let chk_res: Result<(str, Vec<transfusion.manifest_ast.CapWidening>), transfusion.util.MsgError> = try transfusion.manifest_ast.apply_edits_checked_opts(snap.text, edits.view_of(), chk_opts)
+            match chk_res {
+                Result.Ok((patched, widenings)) => {
+                    for cs in cand_summaries { rep.planned_edits.push(cs.clone()) }
+                    preview_manifest_updates.push((rel_path_under(repo_canon, snap.path), patched))
+                    for w in widenings {
+                        rep.fix_packets.push(transfusion.fix_packets.make_cap_widening_packet(snap.path, w))
+                    }
+                }
+                Result.Err(e) => {
+                    rep.status = "failed"
+                    rep.failed_stage = .Some("manifest")
+                    rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "fail", duration_ms: 0, detail: e.msg.clone() })
+                    rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "manifest_failed", file: .Some(snap.path.clone()), message: e.msg, rule: "manifest_ast_patch", suggestion: "Inspect manifest syntax and formatting before retrying.", verify_cmd: "transfusion plan ." }))
+                    write_plan_out_if_requested(opts.out_file, rep)?
+                    return rep
+                }
+            }
+        }
+    }
+    if !same_ver {
+        rep.behavior_alerts = collect_unique_alerts(from_ver, to_ver, all_snaps.view_of())
+    }
+
+    // Validate scratch root and BLOOD_PKG_CACHE are strictly outside the real checkout BEFORE creating preview.
+    let canon_tmp = match validate_plan_scratch_env(repo_canon) {
+        Result.Ok(c) => c
+        Result.Err(sc_err) => {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: sc_err.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "preflight_failed", file: .None, message: sc_err, rule: "preview_workspace_alloc", suggestion: "Set TMPDIR and BLOOD_PKG_CACHE outside the repository checkout.", verify_cmd: "transfusion plan ." }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+
+    let pack_tag = if transfusion.packs.is_known_pack_version(from_ver) { "" } else { "; external pack" }
+    let preflight_detail = if inv.stale_pin_count > 0 && !opts.refresh_pins {
+        "${from_ver} -> ${to_ver} (${tc_info.variant}${pack_tag}; ${inv.stale_pin_count} stale local git pin(s), pass --refresh-pins to update)"
+    } else {
+        "${from_ver} -> ${to_ver} (${tc_info.variant}${pack_tag})"
+    }
+    rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "ok", duration_ms: 0, detail: preflight_detail })
+
+    // Allocate the isolated preview directly inside the canonical validated scratch base (never via raw TMPDIR).
+    // Always isolate BLOOD_DB; for online plans also isolate BLOOD_PKG_CACHE, while offline plans preserve the
+    // read-only host mirror cache (XDG_CACHE_HOME, HOME, or BLOOD_PKG_CACHE) just like `up --offline`.
+    let scratch_base = match alloc_private_scratch_dir(canon_tmp, "tf-plan-preview") {
+        Result.Ok(d) => d
+        Result.Err(msg) => {
+            rep.status = "failed"
+            rep.failed_stage = .Some("rewrite_preview")
+            rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: msg, rule: "preview_workspace_alloc", suggestion: "Verify TMPDIR is writable and has available disk space.", verify_cmd: "transfusion plan ." }))
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    if (validate_root_not_inside_repo(repo_canon, scratch_base, "preview scratch directory", false)) is Result.Err(sc_err) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("rewrite_preview")
+        rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: sc_err.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: sc_err, rule: "preview_workspace_alloc", suggestion: "Set TMPDIR outside the repository checkout.", verify_cmd: "transfusion plan ." }))
+        cleanup_preview_scratch_dir(scratch_base, mut rep)
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    let preview_root = std.path.join(scratch_base, "ws")
+    let preview_git_boundary = std.path.join(preview_root, ".git")
+    let preview_db = std.path.join(scratch_base, "db")
+    let preview_cache: Option<str> = if opts.offline { .None } else { .Some(std.path.join(scratch_base, "pkg-cache")) }
+    let mk_ws: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(preview_root)
+    let mk_gb: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(preview_git_boundary, 448u32)
+    let mk_db: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(preview_db)
+    if (mk_ws) is Result.Err(_) || (mk_gb) is Result.Err(_) || (mk_db) is Result.Err(_) {
+        let msg = "failed to create isolated preview workspace or scratch db"
+        rep.status = "failed"
+        rep.failed_stage = .Some("rewrite_preview")
+        rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: msg, rule: "preview_workspace_alloc", suggestion: "Verify TMPDIR is writable.", verify_cmd: "transfusion plan ." }))
+        cleanup_preview_scratch_dir(scratch_base, mut rep)
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    if (preview_cache) is .Some(pc) {
+        let mk_pc: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(pc)
+        if (mk_pc) is Result.Err(e) {
+            let msg = "failed to create isolated preview pkg cache: ${transfusion.util.fmt_io_err(e)}"
+            rep.status = "failed"
+            rep.failed_stage = .Some("rewrite_preview")
+            rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: msg, rule: "preview_workspace_alloc", suggestion: "Verify TMPDIR is writable.", verify_cmd: "transfusion plan ." }))
+            cleanup_preview_scratch_dir(scratch_base, mut rep)
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    let preview_env_cfg = transfusion.workspace_env.build_blood_env_config(
+        tc_info,
+        transfusion.workspace_env.BloodEnvOptions {
+            offline: opts.offline,
+            allow_local_git: eff_allow_local_git,
+            explicit_std_store: opts.std_store.clone(),
+            blood_db: .Some(preview_db),
+            blood_pkg_cache: preview_cache,
+        },
+    )
+
+    if (transfusion.workspace_env.copy_repo_for_preview_with_members(repo_canon, preview_root, extra_dirs.view_of())) is Result.Err(cmsg) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("rewrite_preview")
+        rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: cmsg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: cmsg, rule: "preview_workspace_copy", suggestion: "Verify workspace files are readable regular files and TMPDIR has space.", verify_cmd: "transfusion plan ." }))
+        cleanup_preview_scratch_dir(scratch_base, mut rep)
+        write_plan_out_if_requested(opts.out_file, rep)?
+        return rep
+    }
+    for upd in preview_manifest_updates {
+        let dst = std.path.join(preview_root, upd.0)
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_text_file(dst, upd.1)
+        if (wr) is Result.Err(e) {
+            let msg = "failed to write preview manifest ${upd.0}: ${transfusion.util.fmt_io_err(e)}"
+            rep.status = "failed"
+            rep.failed_stage = .Some("rewrite_preview")
+            rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "rewrite_error", code: "rewrite_failed", file: .None, message: msg, rule: "preview_manifest_write", suggestion: "Verify TMPDIR is writable.", verify_cmd: "transfusion plan ." }))
+            cleanup_preview_scratch_dir(scratch_base, mut rep)
+            write_plan_out_if_requested(opts.out_file, rep)?
+            return rep
+        }
+    }
+    if !same_ver && transfusion.packs.needs_impl_visibility_codemod(from_ver, to_ver) {
+        let tcm = std.sys.Clock.now()
+        let src_roots = source_roots_for_snaps(preview_root, repo_canon, all_snaps.view_of())
+        match transfusion.codemod.apply_legacy_impl_visibility_roots(preview_root, src_roots.view_of()) {
+            Result.Ok(cm_edits) => {
+                if cm_edits.len() > 0 {
+                    let total_reps: u64 = 0
+                    for ce in cm_edits {
+                        total_reps += ce.replacements
+                        let rel = rel_path_under(preview_root, ce.path)
+                        rep.planned_edits.push(transfusion.card.PlannedEditSummary {
+                            path: std.path.join(repo_canon, rel),
+                            rule: "legacy_impl_visibility",
+                            summary: "strip legacy impl/layer visibility (${ce.replacements} edit(s))",
+                        })
+                    }
+                    rep.stages.push(transfusion.card.StageResult {
+                        name: "legacy_codemod_preview",
+                        status: "ok",
+                        duration_ms: ms_since(tcm, std.sys.Clock.now()),
+                        detail: "${cm_edits.len()} file(s), ${total_reps} impl/layer visibility edit(s)",
+                    })
+                }
+            }
+            Result.Err(cm_err) => {
+                rep.status = "failed"
+                rep.failed_stage = .Some("legacy_codemod_preview")
+                rep.stages.push(transfusion.card.StageResult { name: "legacy_codemod_preview", status: "fail", duration_ms: ms_since(tcm, std.sys.Clock.now()), detail: cm_err.clone() })
+                rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "impl_visibility", code: "rewrite_failed", file: .None, message: cm_err, rule: "blood_0_0_29_impl_visibility", suggestion: "Inspect source file permissions and syntax before retrying.", verify_cmd: "transfusion plan ." }))
+                cleanup_preview_scratch_dir(scratch_base, mut rep)
+                write_plan_out_if_requested(opts.out_file, rep)?
+                return rep
+            }
+        }
+    }
+    if workspace_needs_pkg_update(repo_canon, all_snaps.view_of()) {
+        let tp = std.sys.Clock.now()
+        match run_pkg_update_scratch(preview_root, blood_bin, preview_env_cfg) {
+            Result.Ok(_) => {
+                rep.stages.push(transfusion.card.StageResult { name: "pkg_update_preview", status: "ok", duration_ms: ms_since(tp, std.sys.Clock.now()), detail: "isolated lockfile preview refreshed" })
+            }
+            Result.Err(pmsg) => {
+                let eff_pmsg = if pmsg.trim().is_empty() { "blood pkg update failed" } else { pmsg.clone() }
+                rep.status = "failed"
+                rep.ok = false
+                rep.migration_ok = false
+                rep.failed_stage = .Some("pkg_update_preview")
+                rep.stages.push(transfusion.card.StageResult { name: "pkg_update_preview", status: "fail", duration_ms: ms_since(tp, std.sys.Clock.now()), detail: eff_pmsg.clone() })
+                rep.fix_packets.push(make_pkg_update_packet(repo_name, eff_pmsg, inv, opts.refresh_pins, .Some(tc_info.variant.clone())))
+                cleanup_preview_scratch_dir(scratch_base, mut rep)
+                write_plan_out_if_requested(opts.out_file, rep)?
+                return rep
+            }
+        }
+    }
+
+    if !same_ver {
+        // Run the EXACT same sequential rewrite pipeline as `up` inside the isolated disposable copy.
+        let trw = std.sys.Clock.now()
+        match run_rewrite_bridge(RewriteReq {
+            repo_canon: preview_root.clone(),
+            blood_bin: blood_bin.clone(),
+            from_ver: from_ver.clone(),
+            to_ver: to_ver.clone(),
+            env_cfg: preview_env_cfg.clone(),
+            migrations_mode: tc_info.migrations_mode.clone(),
+            migrations_dir: tc_info.migrations_dir.clone(),
+            scratch_parent: .Some(scratch_base.clone()),
+            real_repo_canon: .Some(repo_canon.clone()),
+        }) {
+            Result.Ok((iters, summary, legacy_edits)) => {
+                rep.rewrite_iterations = iters
+                rep.rewrite_summary = .Some(summary.clone())
+                for le in legacy_edits {
+                    let mapped_path = if le.1.starts_with(preview_root) {
+                        std.path.join(repo_canon, rel_path_under(preview_root, le.1))
+                    } else if !le.1.starts_with("/") {
+                        std.path.join(repo_canon, le.1)
+                    } else {
+                        le.1.clone()
+                    }
+                    rep.planned_edits.push(transfusion.card.PlannedEditSummary {
+                        path: mapped_path,
+                        rule: "legacy_syntax:${le.0}",
+                        summary: "legacy syntax pass '${le.0}'",
+                    })
+                }
+                rep.status = "ready"
+                rep.ok = true
+                rep.migration_ok = true
+                rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "ok", duration_ms: ms_since(trw, std.sys.Clock.now()), detail: summary })
+            }
+            Result.Err(err) => {
+                rep.rewrite_summary = .Some(err.msg.clone())
+                rep.status = "failed"
+                rep.ok = false
+                rep.migration_ok = false
+                rep.failed_stage = .Some("rewrite_preview")
+                rep.stages.push(transfusion.card.StageResult { name: "rewrite_preview", status: "fail", duration_ms: ms_since(trw, std.sys.Clock.now()), detail: err.msg.clone() })
+                let rps = transfusion.fix_packets.packets_from_rewrite_streams(repo_name, err.stdout, err.stderr, .Some(tc_info.variant.clone()))
+                for rp in rps { rep.fix_packets.push(rp.clone()) }
+            }
+        }
+    } else {
+        rep.status = "ready"
+        rep.ok = true
+        rep.migration_ok = true
+    }
+
+    cleanup_preview_scratch_dir(scratch_base, mut rep)
+    write_plan_out_if_requested(opts.out_file, rep)?
+    rep
+}
+
+/// Builds a package binary into `req.out_path` using an isolated scratch `--db`.
+priv fn build_binary_scratch(req: BuildReq) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let db_res: Result<std.r#test.TempDir, std.sys.IoError> = try transfusion.util.make_temp_dir("bm-bin-db")
+    let Result.Ok(db) = db_res else { return Result.Err("failed to allocate scratch --db for build") }
+    defer { std.r#test.TempDir.close_quiet(move db) }
+    let args: Vec<str> = ["build", req.entry.clone(), "-o", req.out_path.clone(), "--db", std.r#test.TempDir.path(db)]
+    let res: Result<transfusion.util.RunOutput, std.sys.IoError> = try transfusion.util.run_blood_timeout_cfg(req.blood, args.view_of(), req.repo_canon, 180_000_000_000, req.env_cfg)
+    match res {
+        Result.Ok(out) => {
+            if out.exit_code == .Some(0) && !out.timed_out && transfusion.util.is_file(req.out_path) {
+                Result.Ok(())
+            } else {
+                let diag = "${out.stdout.trim()} ${out.stderr.trim()}".trim()
+                Result.Err(if diag.is_empty() { "build failed" } else { diag })
+            }
+        }
+        Result.Err(e) => Result.Err(transfusion.util.fmt_io_err(e))
+    }
+}
+
+/// Performs atomic rollback from the journal matching `staged_tx_id` and populates report rollback status.
+priv fn rollback_and_record(repo_canon: str, staged_tx_id: str, mut rep: transfusion.card.UpgradeReport) needs { std.sys.Env, std.sys.Fs } {
+    let rb = transfusion.tx_journal.restore_snapshot_for_tx(repo_canon, staged_tx_id)
+    rep.journal_path = .Some(rb.journal_path)
+    rep.migration_ok = false
+    if rb.errors.len() == 0 {
+        rep.rolled_back = true
+        rep.rollback_status = "ok"
+        rep.status = "rolled_back"
+        rep.stages.push(transfusion.card.StageResult {
+            name: "rollback",
+            status: "ok",
+            duration_ms: 0,
+            detail: "restored ${rb.restored} file(s), removed ${rb.removed} created file(s)",
+        })
+    } else {
+        rep.rolled_back = false
+        rep.rollback_status = "incomplete"
+        rep.rollback_errors = rb.errors
+        rep.status = "rollback_incomplete"
+        rep.stages.push(transfusion.card.StageResult {
+            name: "rollback",
+            status: "fail",
+            duration_ms: 0,
+            detail: "incomplete rollback (${rep.rollback_errors.len()} error(s))",
+        })
+    }
+}
+
+priv struct ArtifactBackup {
+    path: str,
+    existed: bool,
+    mode: Option<u32>,
+    bytes: Vec<u8>,
+}
+
+priv fn snapshot_artifact_backup(path: str) -> Result<ArtifactBackup, str> needs { std.sys.Fs } {
+    if !transfusion.util.path_exists(path) {
+        return Result.Ok(ArtifactBackup { path: path.clone(), existed: false, mode: .None, bytes: [] })
+    }
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    let mode: Option<u32> = match st_r {
+        Result.Ok(st) => {
+            if st.kind != .File {
+                return Result.Err("artifact destination is not a regular file")
+            }
+            .Some(st.mode.to_u32() & 4095u32)
+        }
+        Result.Err(e) => return Result.Err(transfusion.util.fmt_io_err(e)),
+    }
+    let rd: Result<Vec<u8>, std.sys.IoError> = try transfusion.util.read_regular_bytes_nofollow(path)
+    match rd {
+        Result.Ok(bs) => Result.Ok(ArtifactBackup { path: path.clone(), existed: true, mode, bytes: bs })
+        Result.Err(e) => Result.Err(transfusion.util.fmt_io_err(e)),
+    }
+}
+
+/// Restores or removes every artifact captured in `backups`, returning any restoration errors.
+priv fn rollback_artifacts(backups: [ArtifactBackup]) -> Vec<str> needs { std.sys.Fs } {
+    let cleanup_errs: Vec<str> = []
+    // First remove newly created artifacts to free space/inodes before restoring pre-existing files.
+    for bk in backups {
+        if !bk.existed {
+            let rm_r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(bk.path)
+            if (rm_r) is Result.Err(e) {
+                if e.kind != .NotFound {
+                    cleanup_errs.push("remove ${bk.path}: ${transfusion.util.fmt_io_err(e)}")
+                }
+            }
+        }
+    }
+    for bk in backups {
+        if bk.existed {
+            let rs: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(bk.path, bk.bytes.view_of(), bk.mode)
+            if (rs) is Result.Err(e) {
+                cleanup_errs.push("restore ${bk.path}: ${transfusion.util.fmt_io_err(e)}")
+            }
+        }
+    }
+    cleanup_errs
+}
+
+/// Writes `--emit-packets`, then `--card` SVG, then `--report`.
+/// Snapshots pre-existing destinations first and restores or removes every attempted
+/// artifact if any write or directory sync fails, returning `(ok, backups)`.
+priv fn finalize_artifacts(opts: UpOptions, mut rep: transfusion.card.UpgradeReport) -> (bool, Vec<ArtifactBackup>) needs { std.sys.Fs } {
+    let had_err = false
+    let failed_art_stage = ""
+    let failed_art_msg = ""
+    let backups: Vec<ArtifactBackup> = []
+    if (opts.emit_packets) is .Some(pp) {
+        match snapshot_artifact_backup(pp) {
+            Result.Ok(bk) => {
+                backups.push(bk)
+                let out_rep = if opts.public_mode { transfusion.card.sanitize_report_public(rep) } else { rep.clone() }
+                let payload = "${transfusion.fix_packets.packets_to_json(out_rep.fix_packets.view_of())}\n"
+                let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(pp, std.bytes.of_str(payload).view_of(), .Some(420u32))
+                if (wr) is Result.Err(e) {
+                    had_err = true
+                    failed_art_stage = "emit_packets"
+                    failed_art_msg = transfusion.util.fmt_io_err(e)
+                    rep.stages.push(transfusion.card.StageResult { name: "emit_packets", status: "fail", duration_ms: 0, detail: failed_art_msg.clone() })
+                }
+            }
+            Result.Err(msg) => {
+                had_err = true
+                failed_art_stage = "emit_packets"
+                failed_art_msg = msg.clone()
+                rep.stages.push(transfusion.card.StageResult { name: "emit_packets", status: "fail", duration_ms: 0, detail: msg })
+            }
+        }
+    }
+    if !had_err {
+        if (opts.card_svg) is .Some(sp) {
+            match snapshot_artifact_backup(sp) {
+                Result.Ok(bk) => {
+                    backups.push(bk)
+                    let svg = transfusion.card.render_svg_card(rep, opts.public_mode)
+                    let sr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(sp, std.bytes.of_str(svg).view_of(), .Some(420u32))
+                    if (sr) is Result.Err(e) {
+                        had_err = true
+                        failed_art_stage = "write_card"
+                        failed_art_msg = transfusion.util.fmt_io_err(e)
+                        rep.stages.push(transfusion.card.StageResult { name: "write_card", status: "fail", duration_ms: 0, detail: failed_art_msg.clone() })
+                    }
+                }
+                Result.Err(msg) => {
+                    had_err = true
+                    failed_art_stage = "write_card"
+                    failed_art_msg = msg.clone()
+                    rep.stages.push(transfusion.card.StageResult { name: "write_card", status: "fail", duration_ms: 0, detail: msg })
+                }
+            }
+        }
+    }
+    if !had_err {
+        if (opts.report_file) is .Some(rp) {
+            match snapshot_artifact_backup(rp) {
+                Result.Ok(bk) => {
+                    backups.push(bk)
+                    let out_rep = if opts.public_mode { transfusion.card.sanitize_report_public(rep) } else { rep.clone() }
+                    let payload = "${transfusion.card.to_json(out_rep)}\n"
+                    let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(rp, std.bytes.of_str(payload).view_of(), .Some(420u32))
+                    if (wr) is Result.Err(e) {
+                        had_err = true
+                        failed_art_stage = "write_report"
+                        failed_art_msg = transfusion.util.fmt_io_err(e)
+                        rep.stages.push(transfusion.card.StageResult { name: "write_report", status: "fail", duration_ms: 0, detail: failed_art_msg.clone() })
+                    }
+                }
+                Result.Err(msg) => {
+                    had_err = true
+                    failed_art_stage = "write_report"
+                    failed_art_msg = msg.clone()
+                    rep.stages.push(transfusion.card.StageResult { name: "write_report", status: "fail", duration_ms: 0, detail: msg })
+                }
+            }
+        }
+    }
+    if had_err {
+        rep.ok = false
+        rep.migration_ok = false
+        if (rep.failed_stage) is .None && !failed_art_stage.is_empty() {
+            rep.failed_stage = .Some(failed_art_stage.clone())
+        }
+        if rep.status == "upgraded" { rep.status = "failed" }
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+            category: "preflight",
+            code: "artifact_write_failed",
+            file: .None,
+            message: if failed_art_msg.is_empty() { "failed to write output artifact" } else { failed_art_msg },
+            rule: "artifact_write",
+            suggestion: "Check permissions and free space on the artifact output directory.",
+            verify_cmd: "transfusion verify .",
+        }))
+        let cleanup_errs = rollback_artifacts(backups.view_of())
+        if cleanup_errs.len() > 0 {
+            for ce in cleanup_errs {
+                rep.rollback_errors.push(ce.clone())
+            }
+            rep.rolled_back = false
+            rep.rollback_status = "incomplete"
+            rep.status = "rollback_incomplete"
+            rep.stages.push(transfusion.card.StageResult {
+                name: "artifact_rollback",
+                status: "fail",
+                duration_ms: 0,
+                detail: "${cleanup_errs.len()} artifact rollback error(s)",
+            })
+        }
+        return (false, backups)
+    }
+    (true, backups)
+}
+
+/// Runs the full 6-stage fail-closed `transfusion up` upgrade transaction.
+pub fn run_up(opts: UpOptions) -> transfusion.card.UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if !transfusion.util.is_dir(opts.dir) {
+        fail transfusion.util.MsgError { msg: "directory does not exist: ${opts.dir}" }
+    }
+    let repo_canon = try { std.sys.Fs.resolve(opts.dir)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve ${opts.dir}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let jroot = transfusion.tx_journal.journal_root_for(repo_canon)?
+    let out_paths: Vec<str> = []
+    if (opts.emit_packets) is .Some(p) { out_paths.push(p.clone()) }
+    if (opts.report_file) is .Some(p) { out_paths.push(p.clone()) }
+    if (opts.card_svg) is .Some(p) { out_paths.push(p.clone()) }
+    if out_paths.len() > 0 {
+        validate_output_paths(repo_canon, .Some(jroot.clone()), out_paths.view_of())?
+    }
+
+    // Acquire exclusive per-repo lock BEFORE reading manifests or git status.
+    let jlock = transfusion.tx_journal.acquire_lock(repo_canon)?
+    defer { transfusion.tx_journal.release_lock(move jlock) }
+
+    let root = read_root_manifest(repo_canon)?
+    let all_snaps = load_all_manifests(repo_canon, root)?
+    let extra_dirs = match extra_dirs_from_snaps(repo_canon, all_snaps.view_of()) {
+        Result.Ok(d) => d
+        Result.Err(msg) => fail transfusion.util.MsgError { msg }
+    }
+    let required_manifests = manifest_paths_from_snaps(all_snaps.view_of())
+    let (blood_bin, detected_ver) = discover_blood_in(opts.blood, opts.to_ver, repo_canon)
+    let to_opt: Option<str> = match opts.to_ver {
+        .Some(v) => .Some(v.clone())
+        .None => detected_ver.clone()
+    }
+    let req_blood_str = opts.blood.clone() ?? blood_bin.clone()
+    let eff_allow_local_git = opts.allow_local_git
+    let tc_info = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+        repo_canon: repo_canon.clone(),
+        requested_blood: req_blood_str,
+        resolved_blood: blood_bin.clone(),
+        version: detected_ver.clone(),
+        to_ver: to_opt.clone(),
+        explicit_std_store: opts.std_store.clone(),
+        explicit_migrations_dir: opts.migrations_dir.clone(),
+        offline: opts.offline,
+        allow_local_git: eff_allow_local_git,
+    })
+    let mpairs = manifest_pairs_from_snaps(all_snaps.view_of())
+    let inv_out = transfusion.workspace_env.collect_workspace_inventory_checked(
+        repo_canon,
+        root.kind,
+        mpairs.view_of(),
+        eff_allow_local_git,
+        tc_info,
+    )
+    let inv = inv_out.inventory
+    let url_to_head = inv_out.url_to_head
+    let env_cfg = transfusion.workspace_env.build_blood_env_config(
+        tc_info,
+        transfusion.workspace_env.BloodEnvOptions {
+            offline: opts.offline,
+            allow_local_git: eff_allow_local_git,
+            explicit_std_store: opts.std_store.clone(),
+        },
+    )
+    let repo_name = transfusion.util.path_file_name(repo_canon)
+    let rep = base_report("up", repo_canon, root.kind)
+    rep.blood = if blood_bin.is_empty() { .None } else { .Some(blood_bin.clone()) }
+    rep.toolchain_variant = .Some(tc_info.variant.clone())
+    rep.workspace_inventory = .Some(inv.clone())
+    rep.to = to_opt.clone()
+
+    // Stage 0: Preflight (BEFORE taking snapshot journal).
+    let t0 = std.sys.Clock.now()
+    if !opts.allow_dirty {
+        if (check_git_clean(repo_canon)) is Result.Err(msg) {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "dirty_working_tree", file: .None, message: msg, rule: "git_clean_working_tree", suggestion: "Commit or stash uncommitted changes, or re-run with --allow-dirty.", verify_cmd: "transfusion up . --allow-dirty" }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    if (tc_info.wrapper_error) is .Some(werr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: werr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "wrapper_invalid", file: .None, message: werr.clone(), rule: "wrapper_doctor_validation", suggestion: "Fix the bloodx wrapper configuration or pass --blood <compiler> directly.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if (inv_out.lockfile_error) is .Some(lerr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: lerr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "lockfile_invalid", file: .Some("package.lock"), message: lerr.clone(), rule: "lockfile_parse", suggestion: "Fix or regenerate package.lock before upgrading.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if inv_out.malformed_local_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for issue in inv_out.malformed_local_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_malformed", file: .Some(issue.0.clone()), message: issue.1.clone(), rule: "local_git_url_validation", suggestion: "Use a valid absolute path or file:/// URL without '..' segments or unsafe subpaths.", verify_cmd: "transfusion up ." }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: inv_out.malformed_local_issues[0].1.clone() })
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    let from_ver = match resolve_effective_from(repo_canon, root.ast.toolchain, opts.from_ver) {
+        Result.Ok(fv) => fv
+        Result.Err((err_status, err_msg)) => {
+            rep.status = err_status.clone()
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: err_msg.clone() })
+            let code = if err_status == "unpinned" { "manifest_unpinned" } else if err_status == "pin_mismatch" { "pin_mismatch" } else { "unsupported_target" }
+            let sug = if err_status == "unpinned" {
+                "Add toolchain: \"<X.Y.Z>\" to the root manifest or pass --from <X.Y.Z>."
+            } else {
+                "Pass a valid --from <X.Y.Z> matching the repository baseline."
+            }
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code, file: .Some(root.path.clone()), message: err_msg, rule: "manifest_toolchain_required", suggestion: sug, verify_cmd: "transfusion up ." }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    rep.from = .Some(from_ver.clone())
+    let .Some(to_ver) = to_opt else {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: "target compiler not found" })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: "target compiler not found", rule: "compiler_discovery", suggestion: "Install the target Blood toolchain or pass --blood <PATH>.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    let tv_chk: Result<(), transfusion.util.MsgError> = try transfusion.codemod.validate_semver(to_ver)
+    if (tv_chk) is Result.Err(e) {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: e.msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: e.msg, rule: "semver_validation", suggestion: "Pass a valid numeric X.Y.Z target version to --to.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if (opts.to_ver) is .Some(req_to) {
+        if detected_ver != .Some(req_to.clone()) {
+            rep.status = "pin_mismatch"
+            rep.failed_stage = .Some("preflight")
+            let msg = "requested ${req_to} does not match discovered compiler"
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "pin_mismatch", file: .None, message: msg, rule: "compiler_version_match", suggestion: "Pass --blood pointing to a Blood ${req_to} compiler binary.", verify_cmd: "transfusion up ." }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    if (opts.std_store) is .Some(es) {
+        if (transfusion.workspace_env.validate_std_store_dir(es)) is Result.Err(msg) {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "std_store_invalid", file: .None, message: msg, rule: "toolchain_std_store_pairing", suggestion: "Pass --std-store <PATH> pointing to a valid Blood std-store directory containing sysroot.k2.", verify_cmd: "transfusion up ." }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    if transfusion.packs.compare_semver(to_ver, from_ver) < 0 {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        let msg = "downgrade ${from_ver} -> ${to_ver} is not supported"
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: msg, rule: "monotonic_upgrade_only", suggestion: "Target a Blood version greater than or equal to ${from_ver}.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    // Enforce local-git policy BEFORE same-version early return and BEFORE snapshot.
+    if inv.has_local_git && !eff_allow_local_git {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        let pkt = make_local_git_policy_packet("up", inv)
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: pkt.message.clone() })
+        rep.fix_packets.push(pkt)
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if eff_allow_local_git && inv_out.probe_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for pi in inv_out.probe_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_probe_failed", file: .None, message: "dep '${pi.0}': ${pi.1}", rule: "local_git_head_resolution", suggestion: "Ensure each local Git dependency points to a valid Git repository root without symlink components.", verify_cmd: "transfusion up . --allow-local-git" }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: inv_out.probe_issues[0].1.clone() })
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if opts.refresh_pins {
+        let coupled_pkts = check_coupled_hash_pins_preflight(all_snaps.view_of(), url_to_head, "up")
+        if coupled_pkts.len() > 0 {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            for cp in coupled_pkts { rep.fix_packets.push(cp.clone()) }
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: coupled_pkts[0].message.clone() })
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    let same_ver = from_ver == to_ver && (root.ast.toolchain) is .Some(_)
+    let has_pin_updates = opts.refresh_pins && has_refreshable_pin_edits(all_snaps.view_of(), url_to_head)
+    if same_ver && !has_pin_updates {
+        rep.ok = true
+        rep.migration_ok = true
+        rep.status = "already_current"
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "ok", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: "already at ${to_ver}; 0 edits" })
+        if opts.ratchet {
+            rep.stages.push(transfusion.card.StageResult { name: "ratchet", status: "skipped", duration_ms: 0, detail: "skipped (already_current)" })
+        }
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    if !same_ver {
+        if tc_info.migrations_mode == "missing" {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            let msg = "no bundled or checkout migrations directory found for compiler ${blood_bin}"
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "migrations_missing", file: .None, message: msg, rule: "rewrite_migrations_dir", suggestion: "Pass --migrations-dir <PATH> pointing to a directory of to-X.Y.Z.blood release migration files.", verify_cmd: "transfusion up . --migrations-dir <PATH>" }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+        if tc_info.migrations_mode == "rules_dir" {
+            if (tc_info.migrations_dir) is .Some(mdir) {
+                if (transfusion.workspace_env.select_migration_rule_files(mdir, from_ver, to_ver)) is Result.Err(merr) {
+                    rep.status = "failed"
+                    rep.failed_stage = .Some("preflight")
+                    rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: merr.clone() })
+                    rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "migrations_missing", file: .None, message: merr, rule: "rewrite_migrations_dir", suggestion: "Pass --migrations-dir <PATH> pointing to a directory containing to-X.Y.Z.blood migration files.", verify_cmd: "transfusion up . --migrations-dir <PATH>" }))
+                    let _ = finalize_artifacts(opts, mut rep)
+                    return rep
+                }
+            }
+        }
+    }
+
+    let (ratchet_baseline, ratchet_err): (Option<(std.r#test.TempDir, str)>, Option<str>) = if opts.ratchet {
+        match prepare_ratchet_baseline(repo_canon, root.ast.entry, opts.old_blood, from_ver, env_cfg) {
+            Result.Ok(pair) => (.Some(move pair), .None)
+            Result.Err(msg) => (.None, .Some(msg))
+        }
+    } else {
+        (.None, .None)
+    }
+    defer { close_opt_td(move ratchet_baseline) }
+    if opts.ratchet && (ratchet_baseline) is .None {
+        rep.status = "failed"
+        rep.failed_stage = .Some("ratchet")
+        let msg = ratchet_err ?? "old compiler or binary entry unavailable for requested --ratchet"
+        rep.stages.push(transfusion.card.StageResult { name: "ratchet", status: "unavailable", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "ratchet_error", code: "ratchet_unavailable", file: .None, message: msg, rule: "ratchet_baseline_required", suggestion: "Pass --old-blood <PATH> for the baseline toolchain or omit --ratchet.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "ok", duration_ms: ms_since(t0, std.sys.Clock.now()), detail: "${from_ver} -> ${to_ver} (${tc_info.variant})" })
+
+    // Stage 1: External durable staged rollback journal covering ALL selected workspace members and src roots.
+    let t1 = std.sys.Clock.now()
+    let snap_res: Result<(str, str), transfusion.util.MsgError> = try transfusion.tx_journal.create_snapshot_with_members(
+        repo_canon,
+        from_ver,
+        to_ver,
+        extra_dirs.view_of(),
+        required_manifests.view_of(),
+    )
+    let (jpath, staged_tx_id) = match snap_res {
+        Result.Ok(pair) => pair
+        Result.Err(e) => {
+            rep.status = "failed"
+            rep.failed_stage = .Some("snapshot")
+            rep.stages.push(transfusion.card.StageResult { name: "snapshot", status: "fail", duration_ms: ms_since(t1, std.sys.Clock.now()), detail: e.msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "journal_commit_failed", file: .None, message: e.msg, rule: "tx_journal_snapshot", suggestion: "Inspect workspace member paths and journal directory permissions.", verify_cmd: "transfusion up ." }))
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+    if staged_tx_id.is_empty() {
+        let em = "snapshot journal returned empty tx_id"
+        rep.status = "failed"
+        rep.failed_stage = .Some("snapshot")
+        rep.stages.push(transfusion.card.StageResult { name: "snapshot", status: "fail", duration_ms: ms_since(t1, std.sys.Clock.now()), detail: em.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "journal_commit_failed", file: .None, message: em, rule: "tx_journal_snapshot", suggestion: "Inspect journal directory permissions.", verify_cmd: "transfusion up ." }))
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+    rep.journal_path = .Some(jpath)
+    rep.stages.push(transfusion.card.StageResult { name: "snapshot", status: "ok", duration_ms: ms_since(t1, std.sys.Clock.now()), detail: "external journal saved" })
+
+    // Stage 2: Lossless manifest patch across ALL workspace manifests (root + members, plus --refresh-pins).
+    if !same_ver {
+        rep.behavior_alerts = collect_unique_alerts(from_ver, to_ver, all_snaps.view_of())
+    }
+    let t2 = std.sys.Clock.now()
+    let applied_count: u64 = 0
+    let post_manifest_snaps: Vec<ManifestSnapshot> = []
+    for snap in all_snaps {
+        let m_edits: Vec<transfusion.manifest_ast.TextEdit> = []
+        let cand_summaries: Vec<transfusion.card.PlannedEditSummary> = []
+        if snap.path == root.path && !same_ver {
+            if (transfusion.manifest_ast.edit_set_toolchain(snap.text, snap.ast, to_ver)) is .Some(ed) {
+                cand_summaries.push(transfusion.card.PlannedEditSummary { path: snap.path.clone(), rule: ed.rule.clone(), summary: "toolchain: ${from_ver} -> ${to_ver}" })
+                m_edits.push(ed)
+            }
+        }
+        if !same_ver {
+            let (pack_edits, pack_rules) = transfusion.packs.plan_pack_manifest_edits(snap.text, snap.ast, from_ver, to_ver)
+            for i in 0u64..pack_edits.len() {
+                let pe = pack_edits[i]
+                let pr = pack_rules[i]
+                cand_summaries.push(transfusion.card.PlannedEditSummary { path: snap.path.clone(), rule: pr.id.clone(), summary: pr.rationale.clone() })
+                m_edits.push(pe.clone())
+            }
+        }
+        if opts.refresh_pins {
+            let pin_edits = transfusion.manifest_ast.edit_refresh_git_revs(snap.text, snap.ast, url_to_head)
+            for pe in pin_edits {
+                cand_summaries.push(transfusion.card.PlannedEditSummary {
+                    path: snap.path.clone(),
+                    rule: "refresh_git_pin",
+                    summary: "${pe.0}: ${short_sha(pe.1)} -> ${short_sha(pe.2)}",
+                })
+                m_edits.push(pe.3.clone())
+            }
+        }
+        if m_edits.len() == 0 {
+            post_manifest_snaps.push(snap.clone())
+            continue
+        }
+        let patch_opts = transfusion.manifest_ast.ApplyCheckOpts { allow_cap_widening: opts.allow_cap_widening, allow_git_rev_refresh: opts.refresh_pins }
+        let patch_res: Result<(str, Vec<transfusion.manifest_ast.CapWidening>), transfusion.util.MsgError> = try transfusion.manifest_ast.apply_edits_checked_opts(snap.text, m_edits.view_of(), patch_opts)
+        let patched_text = match patch_res {
+            Result.Ok((ps, _)) => ps
+            Result.Err(e) => {
+                rep.failed_stage = .Some("manifest")
+                if e.msg.starts_with("cap_widening_required") {
+                    let d = transfusion.fleet_diag.Diagnostic {
+                        repo: repo_name.clone(),
+                        code: "cap_widening_required",
+                        file: .Some(snap.path.clone()),
+                        line: .None,
+                        message: e.msg.clone(),
+                        raw: e.msg.clone(),
+                    }
+                    rep.fix_packets.push(transfusion.fix_packets.from_diagnostic(d))
+                } else {
+                    rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "manifest_failed", file: .Some(snap.path.clone()), message: e.msg.clone(), rule: "manifest_ast_patch", suggestion: "Inspect manifest syntax and formatting before retrying.", verify_cmd: "transfusion up ." }))
+                }
+                rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "fail", duration_ms: ms_since(t2, std.sys.Clock.now()), detail: e.msg })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+        let patched_ast_res: Result<transfusion.manifest_ast.ManifestAst, transfusion.util.MsgError> = try transfusion.manifest_ast.parse_manifest_strict(patched_text)
+        let patched_ast = match patched_ast_res {
+            Result.Ok(pa) => pa
+            Result.Err(e) => {
+                rep.failed_stage = .Some("manifest")
+                rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "manifest_failed", file: .Some(snap.path.clone()), message: e.msg.clone(), rule: "manifest_ast_patch", suggestion: "Inspect manifest syntax and formatting before retrying.", verify_cmd: "transfusion up ." }))
+                rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "fail", duration_ms: ms_since(t2, std.sys.Clock.now()), detail: e.msg })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+        let orig_mode = try { transfusion.util.file_mode_or_default(snap.path)? } catch {
+            e => {
+                let em = transfusion.util.fmt_io_err(e)
+                rep.failed_stage = .Some("manifest")
+                rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "manifest_failed", file: .Some(snap.path.clone()), message: em.clone(), rule: "manifest_mode_read", suggestion: "Check file permissions on manifest.", verify_cmd: "transfusion up ." }))
+                rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "fail", duration_ms: ms_since(t2, std.sys.Clock.now()), detail: em })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+        let wr: Result<(), std.sys.IoError> = try transfusion.util.write_atomic_mode(snap.path, std.bytes.of_str(patched_text).view_of(), .Some(orig_mode))
+        if (wr) is Result.Err(e) {
+            let em = transfusion.util.fmt_io_err(e)
+            rep.failed_stage = .Some("manifest")
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "manifest_failed", file: .Some(snap.path.clone()), message: em.clone(), rule: "manifest_write", suggestion: "Check filesystem permissions and free space.", verify_cmd: "transfusion up ." }))
+            rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "fail", duration_ms: ms_since(t2, std.sys.Clock.now()), detail: em })
+            rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+        post_manifest_snaps.push(ManifestSnapshot { path: snap.path.clone(), text: patched_text, ast: patched_ast })
+        for cs in cand_summaries { rep.planned_edits.push(cs.clone()) }
+        applied_count += m_edits.len()
+    }
+    rep.stages.push(transfusion.card.StageResult { name: "manifest", status: "ok", duration_ms: ms_since(t2, std.sys.Clock.now()), detail: "${applied_count} edit(s) applied" })
+
+    // Stage 2.5: Token-safe pre-rewrite codemod for Blood 0.0.29+ impl/layer visibility removal.
+    if !same_ver && transfusion.packs.needs_impl_visibility_codemod(from_ver, to_ver) {
+        let tcm = std.sys.Clock.now()
+        let src_roots = source_roots_for_snaps(repo_canon, repo_canon, all_snaps.view_of())
+        match transfusion.codemod.apply_legacy_impl_visibility_roots(repo_canon, src_roots.view_of()) {
+            Result.Ok(cm_edits) => {
+                if cm_edits.len() > 0 {
+                    let total_reps: u64 = 0
+                    for ce in cm_edits {
+                        total_reps += ce.replacements
+                        rep.planned_edits.push(transfusion.card.PlannedEditSummary {
+                            path: ce.path.clone(),
+                            rule: "legacy_impl_visibility",
+                            summary: "strip legacy impl/layer visibility (${ce.replacements} edit(s))",
+                        })
+                    }
+                    rep.stages.push(transfusion.card.StageResult {
+                        name: "legacy_codemod",
+                        status: "ok",
+                        duration_ms: ms_since(tcm, std.sys.Clock.now()),
+                        detail: "${cm_edits.len()} file(s), ${total_reps} impl/layer visibility edit(s)",
+                    })
+                }
+            }
+            Result.Err(cm_err) => {
+                rep.failed_stage = .Some("legacy_codemod")
+                rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "impl_visibility", code: "rewrite_failed", file: .None, message: cm_err.clone(), rule: "blood_0_0_29_impl_visibility", suggestion: "Inspect source file permissions and syntax before retrying.", verify_cmd: "transfusion up ." }))
+                rep.stages.push(transfusion.card.StageResult { name: "legacy_codemod", status: "fail", duration_ms: ms_since(tcm, std.sys.Clock.now()), detail: cm_err })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+    }
+
+    // Stage 3: Lockfile refresh when package.lock or ANY workspace manifest has external deps.
+    if workspace_needs_pkg_update(repo_canon, all_snaps.view_of()) {
+        let t3 = std.sys.Clock.now()
+        match run_pkg_update_scratch(repo_canon, blood_bin, env_cfg) {
+            Result.Ok(_) => {
+                rep.stages.push(transfusion.card.StageResult { name: "pkg_update", status: "ok", duration_ms: ms_since(t3, std.sys.Clock.now()), detail: "lockfile refreshed" })
+            }
+            Result.Err(pmsg) => {
+                let eff_pmsg = if pmsg.trim().is_empty() { "blood pkg update failed" } else { pmsg.clone() }
+                rep.failed_stage = .Some("pkg_update")
+                rep.fix_packets.push(make_pkg_update_packet(repo_name, eff_pmsg, inv, opts.refresh_pins, .Some(tc_info.variant.clone())))
+                rep.stages.push(transfusion.card.StageResult { name: "pkg_update", status: "fail", duration_ms: ms_since(t3, std.sys.Clock.now()), detail: eff_pmsg })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+    }
+
+    // Stage 4: Strict fail-closed upstream `blood rewrite` (bundled `--to` or `--migrations-dir` rules).
+    if !same_ver {
+        let t4 = std.sys.Clock.now()
+        match run_rewrite_bridge(RewriteReq {
+            repo_canon: repo_canon.clone(),
+            blood_bin: blood_bin.clone(),
+            from_ver: from_ver.clone(),
+            to_ver: to_ver.clone(),
+            env_cfg: env_cfg.clone(),
+            migrations_mode: tc_info.migrations_mode.clone(),
+            migrations_dir: tc_info.migrations_dir.clone(),
+        }) {
+            Result.Ok((iters, detail, legacy_edits)) => {
+                rep.rewrite_iterations = iters
+                rep.rewrite_summary = .Some(detail)
+                for le in legacy_edits {
+                    let mapped_path = if !le.1.starts_with("/") { std.path.join(repo_canon, le.1) } else { le.1.clone() }
+                    rep.planned_edits.push(transfusion.card.PlannedEditSummary {
+                        path: mapped_path,
+                        rule: "legacy_syntax:${le.0}",
+                        summary: "legacy syntax pass '${le.0}'",
+                    })
+                }
+                rep.stages.push(transfusion.card.StageResult { name: "rewrite", status: "ok", duration_ms: ms_since(t4, std.sys.Clock.now()), detail: "${iters} pass(es)" })
+            }
+            Result.Err(err) => {
+                rep.failed_stage = .Some("rewrite")
+                rep.rewrite_summary = .Some(err.msg.clone())
+                let rps = transfusion.fix_packets.packets_from_rewrite_streams(repo_name, err.stdout, err.stderr, .Some(tc_info.variant.clone()))
+                for rp in rps { rep.fix_packets.push(rp.clone()) }
+                rep.stages.push(transfusion.card.StageResult { name: "rewrite", status: "fail", duration_ms: ms_since(t4, std.sys.Clock.now()), detail: err.msg })
+                rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+                let _ = finalize_artifacts(opts, mut rep)
+                return rep
+            }
+        }
+    }
+
+    // Pre-verify capability monotonicity gate across ALL dynamically discovered workspace manifests.
+    if (verify_workspace_monotonicity_dynamic(repo_canon, post_manifest_snaps.view_of(), opts.allow_cap_widening)) is Result.Err((mpath, w)) {
+        rep.failed_stage = .Some("cap_gate")
+        rep.fix_packets.push(transfusion.fix_packets.make_cap_widening_packet(mpath, w))
+        rep.stages.push(transfusion.card.StageResult { name: "cap_gate", status: "fail", duration_ms: 0, detail: "post-subprocess cap_widening_required" })
+        rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+
+    // Stage 5: Mandatory verification gates in isolated scratch --db.
+    let vo = run_verify_gates(repo_canon, blood_bin, opts.skip_tests, env_cfg, .Some(tc_info.variant.clone()))
+    rep.check_ok = vo.check_ok
+    rep.lint_ok = vo.lint_ok
+    rep.lint_errors = vo.lint_errors
+    rep.lint_warnings = vo.lint_warnings
+    rep.tests_ok = vo.tests_ok
+    rep.fix_packets = vo.packets
+    for st in vo.stages { rep.stages.push(st.clone()) }
+
+    let tests_passed = match vo.tests_ok { .Some(v) => v, .None => true }
+    if vo.check_ok != .Some(true) || vo.lint_ok != .Some(true) || !tests_passed {
+        rep.failed_stage = .Some(vo.failed_stage ?? "check")
+        rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+
+    // Stage 6: Workspace behavior alerts, required ratchet (if requested), artifacts, then journal commit.
+    if !same_ver {
+        if (try read_root_manifest(repo_canon)) is Result.Ok(post_root) {
+            if (try load_all_manifests(repo_canon, post_root)) is Result.Ok(post_snaps) {
+                rep.behavior_alerts = collect_unique_alerts(from_ver, to_ver, post_snaps.view_of())
+            }
+        }
+    }
+    if opts.ratchet {
+        let rt_start = std.sys.Clock.now()
+        let rt_ok = false
+        let rt_detail = "ratchet failed"
+        if (ratchet_baseline) is .Some((td, obp)) && (root.ast.entry) is .Some(ent) {
+            let nbp = std.path.join(std.r#test.TempDir.path(td), "new_bin")
+            match build_binary_scratch(BuildReq { repo_canon: repo_canon.clone(), blood: blood_bin.clone(), entry: ent.value.clone(), out_path: nbp.clone(), env_cfg: env_cfg.clone() }) {
+                Result.Ok(_) => {
+                    let rcfg = transfusion.ratchet.RatchetConfig {
+                        old_bin: obp.clone(),
+                        new_bin: nbp,
+                        args: ["--version"],
+                        runs: 6,
+                        max_regression_pct: 15.0,
+                        max_size_growth_pct: 25.0,
+                        compare_json: false,
+                        ignore_stdout: false,
+                        timeout_secs: 30,
+                        allow_nonzero: true,
+                        abs_noise_floor_us: 500,
+                    }
+                    match try transfusion.ratchet.run_ratchet(rcfg) {
+                        Result.Ok(rr) => {
+                            rep.ratchet = .Some(transfusion.card.RatchetSummary {
+                                ok: rr.ok,
+                                old_bytes: rr.old_bytes,
+                                new_bytes: rr.new_bytes,
+                                size_delta_pct: rr.size_delta_pct,
+                                old_median_us: rr.old_median_us,
+                                new_median_us: rr.new_median_us,
+                                latency_delta_pct: rr.latency_delta_pct,
+                                old_iqr_us: rr.old_iqr_us,
+                                new_iqr_us: rr.new_iqr_us,
+                                stderr_match: rr.stderr_match,
+                            })
+                            rt_ok = rr.ok
+                            rt_detail = if rr.ok { "passed" } else { "ratchet regression or parity failure" }
+                        }
+                        Result.Err(e) => { rt_detail = e.msg }
+                    }
+                }
+                Result.Err(m) => { rt_detail = "new-bin build failed: ${m}" }
+            }
+        }
+        rep.stages.push(transfusion.card.StageResult {
+            name: "ratchet",
+            status: if rt_ok { "pass" } else { "fail" },
+            duration_ms: ms_since(rt_start, std.sys.Clock.now()),
+            detail: rt_detail.clone(),
+        })
+        if !rt_ok {
+            rep.failed_stage = .Some("ratchet")
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "ratchet_error", code: "ratchet_failed", file: .None, message: rt_detail, rule: "ratchet_regression_gate", suggestion: "Inspect binary parity, size delta, or latency regression in ratchet output.", verify_cmd: "transfusion verify ." }))
+            rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+            let _ = finalize_artifacts(opts, mut rep)
+            return rep
+        }
+    }
+
+    // Final post-tx capability monotonicity gate across ALL dynamically discovered workspace manifests.
+    if (verify_workspace_monotonicity_dynamic(repo_canon, post_manifest_snaps.view_of(), opts.allow_cap_widening)) is Result.Err((mpath, w)) {
+        rep.failed_stage = .Some("cap_gate")
+        rep.fix_packets.push(transfusion.fix_packets.make_cap_widening_packet(mpath, w))
+        rep.stages.push(transfusion.card.StageResult { name: "cap_gate", status: "fail", duration_ms: 0, detail: "post-tx cap_widening_required" })
+        rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+        let _ = finalize_artifacts(opts, mut rep)
+        return rep
+    }
+
+    // Keep the repository transaction pending until ALL required artifacts are durably written.
+    // Set final committed journal_path before serializing --report so disk report matches returned report.
+    let final_jpath = std.path.join(std.path.join(jroot, "tx"), "tx.json")
+    rep.journal_path = .Some(final_jpath)
+    rep.ok = true
+    rep.migration_ok = true
+    rep.failed_stage = .None
+    rep.rollback_status = "not_needed"
+    rep.status = "upgraded"
+    let (art_ok, art_backups) = finalize_artifacts(opts, mut rep)
+    if !art_ok {
+        let art_rb_errs = rep.rollback_errors.clone()
+        rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+        if art_rb_errs.len() > 0 {
+            for ae in art_rb_errs { rep.rollback_errors.push(ae.clone()) }
+            rep.rolled_back = false
+            rep.rollback_status = "incomplete"
+            rep.status = "rollback_incomplete"
+        }
+        return rep
+    }
+
+    let cm_res: Result<str, transfusion.util.MsgError> = try transfusion.tx_journal.commit_snapshot(repo_canon)
+    match cm_res {
+        Result.Ok(committed_jpath) => {
+            rep.journal_path = .Some(committed_jpath)
+        }
+        Result.Err(e) => {
+            rep.ok = false
+            rep.migration_ok = false
+            rep.failed_stage = .Some("journal_commit")
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "journal_commit_failed", file: .None, message: e.msg.clone(), rule: "tx_journal_commit", suggestion: "Inspect journal directory permissions and free disk space.", verify_cmd: "transfusion up ." }))
+            rep.stages.push(transfusion.card.StageResult { name: "journal_commit", status: "fail", duration_ms: 0, detail: e.msg })
+            let art_rb_errs = rollback_artifacts(art_backups.view_of())
+            rollback_and_record(repo_canon, staged_tx_id.clone(), mut rep)
+            if art_rb_errs.len() > 0 {
+                for ae in art_rb_errs { rep.rollback_errors.push(ae.clone()) }
+                rep.rolled_back = false
+                rep.rollback_status = "incomplete"
+                rep.status = "rollback_incomplete"
+                rep.stages.push(transfusion.card.StageResult { name: "artifact_rollback", status: "fail", duration_ms: 0, detail: "${art_rb_errs.len()} artifact rollback error(s)" })
+            }
+            return rep
+        }
+    }
+
+    rep
+}
+
+/// Runs standalone verification (`check` + `lint` + `test`) in an isolated scratch `--db`.
+pub fn run_verify(opts: VerifyOptions) -> transfusion.card.UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    if !transfusion.util.is_dir(opts.dir) {
+        fail transfusion.util.MsgError { msg: "directory does not exist: ${opts.dir}" }
+    }
+    let repo_canon = try { std.sys.Fs.resolve(opts.dir)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve ${opts.dir}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let root = read_root_manifest(repo_canon)?
+    let all_snaps = load_all_manifests(repo_canon, root)?
+    let (blood_bin, detected_ver) = discover_blood_in(opts.blood, .None, repo_canon)
+    let req_blood_str = opts.blood.clone() ?? blood_bin.clone()
+    let eff_allow_local_git = opts.allow_local_git
+    let tc_info = transfusion.workspace_env.detect_toolchain_info(transfusion.workspace_env.ToolchainDetectReq {
+        repo_canon: repo_canon.clone(),
+        requested_blood: req_blood_str,
+        resolved_blood: blood_bin.clone(),
+        version: detected_ver.clone(),
+        to_ver: detected_ver.clone(),
+        explicit_std_store: opts.std_store.clone(),
+        explicit_migrations_dir: .None,
+        offline: opts.offline,
+        allow_local_git: eff_allow_local_git,
+    })
+    let mpairs = manifest_pairs_from_snaps(all_snaps.view_of())
+    let inv_out = transfusion.workspace_env.collect_workspace_inventory_checked(
+        repo_canon,
+        root.kind,
+        mpairs.view_of(),
+        eff_allow_local_git,
+        tc_info,
+    )
+    let inv = inv_out.inventory
+    let env_cfg = transfusion.workspace_env.build_blood_env_config(
+        tc_info,
+        transfusion.workspace_env.BloodEnvOptions {
+            offline: opts.offline,
+            allow_local_git: eff_allow_local_git,
+            explicit_std_store: opts.std_store.clone(),
+        },
+    )
+
+    let rep = base_report("verify", repo_canon, root.kind)
+    rep.blood = .Some(blood_bin.clone())
+    rep.toolchain_variant = .Some(tc_info.variant.clone())
+    rep.workspace_inventory = .Some(inv.clone())
+    rep.from = if (root.ast.toolchain) is .Some(tc) { .Some(tc.value.clone()) } else { .None }
+    rep.to = detected_ver.clone()
+
+    if (tc_info.wrapper_error) is .Some(werr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: werr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "wrapper_invalid", file: .None, message: werr.clone(), rule: "wrapper_doctor_validation", suggestion: "Fix the bloodx wrapper configuration or pass --blood <compiler> directly.", verify_cmd: "transfusion verify ." }))
+        return rep
+    }
+    if blood_bin.is_empty() || (detected_ver) is .None {
+        rep.status = "unsupported"
+        rep.failed_stage = .Some("preflight")
+        let msg = "target compiler version probe failed or compiler not found"
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "unsupported_target", file: .None, message: msg, rule: "compiler_discovery", suggestion: "Install a valid Blood toolchain or pass --blood <PATH>.", verify_cmd: "transfusion verify ." }))
+        return rep
+    }
+    if (inv_out.lockfile_error) is .Some(lerr) {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: lerr.clone() })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: "lockfile_invalid", file: .Some("package.lock"), message: lerr.clone(), rule: "lockfile_parse", suggestion: "Fix or regenerate package.lock before verifying.", verify_cmd: "transfusion verify ." }))
+        return rep
+    }
+    if inv_out.malformed_local_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for issue in inv_out.malformed_local_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_malformed", file: .Some(issue.0.clone()), message: issue.1.clone(), rule: "local_git_url_validation", suggestion: "Use a valid absolute path or file:/// URL without '..' segments or unsafe subpaths.", verify_cmd: "transfusion verify ." }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: inv_out.malformed_local_issues[0].1.clone() })
+        return rep
+    }
+    if (opts.std_store) is .Some(es) {
+        if (transfusion.workspace_env.validate_std_store_dir(es)) is Result.Err(msg) {
+            rep.status = "failed"
+            rep.failed_stage = .Some("preflight")
+            rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: msg.clone() })
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "toolchain_config", code: "std_store_invalid", file: .None, message: msg, rule: "toolchain_std_store_pairing", suggestion: "Pass --std-store <PATH> pointing to a valid Blood std-store directory containing sysroot.k2.", verify_cmd: "transfusion verify ." }))
+            return rep
+        }
+    }
+    if inv.has_local_git && !eff_allow_local_git {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        let pkt = make_local_git_policy_packet("verify", inv)
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: pkt.message.clone() })
+        rep.fix_packets.push(pkt)
+        return rep
+    }
+    if eff_allow_local_git && inv_out.probe_issues.len() > 0 {
+        rep.status = "failed"
+        rep.failed_stage = .Some("preflight")
+        for pi in inv_out.probe_issues {
+            rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "local_git_policy", code: "local_git_probe_failed", file: .None, message: "dep '${pi.0}': ${pi.1}", rule: "local_git_head_resolution", suggestion: "Ensure each local Git dependency points to a valid Git repository root without symlink components.", verify_cmd: "transfusion verify . --allow-local-git" }))
+        }
+        rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: inv_out.probe_issues[0].1.clone() })
+        return rep
+    }
+
+    let vo = run_verify_gates(repo_canon, blood_bin, opts.skip_tests, env_cfg, .Some(tc_info.variant.clone()))
+    let tests_passed = match vo.tests_ok { .Some(v) => v, .None => true }
+    let ok = vo.check_ok == .Some(true) && vo.lint_ok == .Some(true) && tests_passed
+    rep.ok = ok
+    rep.migration_ok = ok
+    rep.failed_stage = if ok { .None } else { .Some(vo.failed_stage ?? "check") }
+    rep.rollback_status = "not_needed"
+    rep.status = if ok { "verified" } else { "failed" }
+    rep.check_ok = vo.check_ok
+    rep.lint_ok = vo.lint_ok
+    rep.lint_errors = vo.lint_errors
+    rep.lint_warnings = vo.lint_warnings
+    rep.tests_ok = vo.tests_ok
+    rep.fix_packets = vo.packets
+    rep.stages = vo.stages
+    rep
+}
+
+/// Restores `dir` safely from the last committed transaction journal (refusing conflicts or consumed journals).
+pub fn run_undo(dir: str) -> transfusion.card.UpgradeReport needs { std.sys.Env, std.sys.Fs } fails { transfusion.util.MsgError } {
+    if !transfusion.util.is_dir(dir) {
+        fail transfusion.util.MsgError { msg: "directory does not exist: ${dir}" }
+    }
+    let repo_canon = try { std.sys.Fs.resolve(dir)? } catch {
+        e => fail transfusion.util.MsgError { msg: "failed to resolve ${dir}: ${transfusion.util.fmt_io_err(e)}" }
+    }
+    let jlock = transfusion.tx_journal.acquire_lock(repo_canon)?
+    defer { transfusion.tx_journal.release_lock(move jlock) }
+    let rb = transfusion.tx_journal.undo_snapshot(repo_canon)
+    let rep = base_report("undo", repo_canon, "snapshot")
+    rep.journal_path = .Some(rb.journal_path)
+    if rb.errors.len() == 0 {
+        rep.ok = true
+        rep.migration_ok = true
+        rep.status = "undone"
+        rep.rolled_back = true
+        rep.rollback_status = "ok"
+        rep.stages.push(transfusion.card.StageResult {
+            name: "undo",
+            status: "ok",
+            duration_ms: 0,
+            detail: "restored ${rb.restored} file(s), removed ${rb.removed} created file(s)",
+        })
+    } else {
+        rep.ok = false
+        rep.migration_ok = false
+        rep.failed_stage = .Some("undo")
+        rep.status = "rollback_incomplete"
+        rep.rollback_status = "incomplete"
+        rep.rollback_errors = rb.errors
+        let is_conflict = for err in rep.rollback_errors {
+            if err.starts_with("conflict:") || err.contains("refusing symlink") || err.contains("not a regular file") || err.contains("already consumed") || err.contains("uncommitted") {
+                break true
+            }
+        } else {
+            false
+        }
+        let u_code = if is_conflict { "undo_conflict" } else { "journal_commit_failed" }
+        let u_rule = if is_conflict { "tx_journal_undo_conflict" } else { "tx_journal_undo" }
+        let u_detail = if rep.rollback_errors.len() > 0 { rep.rollback_errors[0].clone() } else { "undo failed" }
+        rep.stages.push(transfusion.card.StageResult {
+            name: "undo",
+            status: "fail",
+            duration_ms: 0,
+            detail: u_detail.clone(),
+        })
+        rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec { category: "preflight", code: u_code, file: .None, message: u_detail, rule: u_rule, suggestion: "Inspect rollback_errors and restore any conflicting files manually.", verify_cmd: "transfusion verify ." }))
+    }
+    rep
+}
+
+/// Constructs a structured preflight setup-error `UpgradeReport` with a stage-specific `FixPacket`.
+pub fn make_setup_error_report(cmd: str, repo: str, msg: str) -> transfusion.card.UpgradeReport {
+    let eff = if msg.trim().is_empty() { "${cmd} setup failed" } else { msg.clone() }
+    let lower = std.text.ascii_lower_str(eff)
+    let code = if lower.contains("manifest") || lower.contains("package.blood") || lower.contains("workspace.blood") || lower.contains("toolchain") {
+        "manifest_failed"
+    } else if lower.contains("package.lock") {
+        "lockfile_invalid"
+    } else {
+        "preflight_failed"
+    }
+    let rule = if code == "manifest_failed" { "manifest_parse" } else if code == "lockfile_invalid" { "lockfile_parse" } else { "preflight_setup" }
+    let rep = base_report(cmd, repo, "unknown")
+    rep.status = "failed"
+    rep.failed_stage = .Some("preflight")
+    rep.stages.push(transfusion.card.StageResult { name: "preflight", status: "fail", duration_ms: 0, detail: eff.clone() })
+    rep.fix_packets.push(transfusion.fix_packets.make_stage_packet(transfusion.fix_packets.StagePacketSpec {
+        category: "preflight",
+        code,
+        file: .None,
+        message: eff,
+        rule,
+        suggestion: "Fix the repository manifest, lockfile, or CLI configuration and re-run.",
+        verify_cmd: "transfusion ${cmd} .",
+    }))
+    rep
+}

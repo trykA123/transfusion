@@ -1,0 +1,455 @@
+namespace transfusion.json_strict
+
+/// Error raised by the strict RFC 8259 JSON parser.
+pub struct JsonError {
+    pub msg: str,
+}
+
+/// Object entry inside a flat `JsonTree` arena (keys sorted canonically).
+pub struct JsonField {
+    pub key: str,
+    pub val: u64,
+}
+
+/// Node stored inside a flat `JsonTree` arena.
+pub enum JsonNode {
+    Null,
+    Bool { value: bool },
+    Number { norm: str },
+    Str { value: str },
+    Array { start: u64, len: u64 },
+    Object { start: u64, len: u64 },
+}
+
+/// Flat arena representation of parsed canonical JSON (avoids recursive enum cloning).
+pub struct JsonTree {
+    pub nodes: Vec<JsonNode>,
+    pub items: Vec<u64>,
+    pub fields: Vec<JsonField>,
+    pub root: u64,
+}
+
+/// Internal parser state.
+priv struct Parser {
+    src: str,
+    pos: u64,
+    nodes: Vec<JsonNode>,
+    items: Vec<u64>,
+    fields: Vec<JsonField>,
+    depth: u64,
+}
+
+const MAX_JSON_DEPTH: u64 = 128
+
+/// Parses JSON strictly, rejecting duplicate object keys, invalid escapes, and trailing bytes.
+pub fn parse_strict_json(input: str) -> JsonTree fails { JsonError } {
+    let p = Parser {
+        src: input.clone(),
+        pos: 0,
+        nodes: [],
+        items: [],
+        fields: [],
+        depth: 0,
+    }
+    let root = parse_value(mut p)?
+    skip_ws(mut p)
+    if p.pos != p.src.len() {
+        fail JsonError { msg: "trailing JSON bytes at offset ${p.pos}" }
+    }
+    JsonTree {
+        nodes: p.nodes,
+        items: p.items,
+        fields: p.fields,
+        root,
+    }
+}
+
+priv fn skip_ws(mut p: Parser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn peek(p: Parser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn push_node(mut p: Parser, move node: JsonNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn expect_lit(mut p: Parser, lit: str, move node: JsonNode) -> u64 fails { JsonError } {
+    let n = lit.len()
+    if p.pos + n > p.src.len() {
+        fail JsonError { msg: "invalid JSON literal at offset ${p.pos}" }
+    }
+    for i in 0u64..n {
+        if p.src.byte(p.pos + i) != lit.byte(i) {
+            fail JsonError { msg: "invalid JSON literal at offset ${p.pos}" }
+        }
+    }
+    p.pos += n
+    push_node(mut p, move node)
+}
+
+priv fn parse_value(mut p: Parser) -> u64 fails { JsonError } {
+    skip_ws(mut p)
+    let .Some(b) = peek(p) else {
+        fail JsonError { msg: "unexpected end of JSON input" }
+    }
+    if b == 110 {
+        expect_lit(mut p, "null", .Null)?
+    } else if b == 116 {
+        expect_lit(mut p, "true", .Bool { value: true })?
+    } else if b == 102 {
+        expect_lit(mut p, "false", .Bool { value: false })?
+    } else if b == 34 {
+        let s = parse_string(mut p)?
+        push_node(mut p, .Str { value: s })
+    } else if b == 91 {
+        parse_array(mut p)?
+    } else if b == 123 {
+        parse_object(mut p)?
+    } else if b == 45 || (b >= 48 && b <= 57) {
+        let num = parse_number(mut p)?
+        push_node(mut p, .Number { norm: num })
+    } else {
+        fail JsonError { msg: "unexpected byte ${b} at offset ${p.pos}" }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u32())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 55).to_u32())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 87).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn read_hex4(src: str, at: u64) -> Option<u32> {
+    if at + 4 > src.len() {
+        return .None
+    }
+    let .Some(d0) = hex_val(src.byte(at)) else { return .None }
+    let .Some(d1) = hex_val(src.byte(at + 1)) else { return .None }
+    let .Some(d2) = hex_val(src.byte(at + 2)) else { return .None }
+    let .Some(d3) = hex_val(src.byte(at + 3)) else { return .None }
+    .Some((d0 * 4096) + (d1 * 256) + (d2 * 16) + d3)
+}
+
+priv fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u32) fails { JsonError } {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        if cp >= 55296 && cp <= 57343 {
+            fail JsonError { msg: "lone surrogate escape in JSON string" }
+        }
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 1114112 {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        fail JsonError { msg: "unicode escape out of range" }
+    }
+}
+
+priv fn parse_string(mut p: Parser) -> str fails { JsonError } {
+    let start = p.pos
+    if peek(p) != .Some(34) {
+        fail JsonError { msg: "expected '\"' at offset ${p.pos}" }
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos += 1
+            return try {
+                std.bytes.Bytes.into_str(move out)?
+            } catch {
+                Malformed { at: _ } => fail JsonError { msg: "invalid UTF-8 string at offset ${start}" }
+            }
+        }
+        if b < 32 {
+            fail JsonError { msg: "unescaped control byte in JSON string at offset ${p.pos}" }
+        }
+        if b == 92 {
+            p.pos += 1
+            if p.pos >= n {
+                fail JsonError { msg: "unterminated escape at offset ${start}" }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1
+            if esc == 34 { out.push_byte(34) }
+            else if esc == 92 { out.push_byte(92) }
+            else if esc == 47 { out.push_byte(47) }
+            else if esc == 98 { out.push_byte(8) }
+            else if esc == 102 { out.push_byte(12) }
+            else if esc == 110 { out.push_byte(10) }
+            else if esc == 114 { out.push_byte(13) }
+            else if esc == 116 { out.push_byte(9) }
+            else if esc == 117 {
+                let .Some(hi) = read_hex4(p.src, p.pos) else {
+                    fail JsonError { msg: "invalid \\u escape at offset ${p.pos}" }
+                }
+                p.pos += 4
+                if hi >= 55296 && hi <= 56319 {
+                    if p.pos + 6 > n || p.src.byte(p.pos) != 92 || p.src.byte(p.pos + 1) != 117 {
+                        fail JsonError { msg: "unpaired high surrogate at offset ${p.pos}" }
+                    }
+                    let .Some(lo) = read_hex4(p.src, p.pos + 2) else {
+                        fail JsonError { msg: "invalid low surrogate escape at offset ${p.pos}" }
+                    }
+                    if lo < 56320 || lo > 57343 {
+                        fail JsonError { msg: "invalid low surrogate value at offset ${p.pos}" }
+                    }
+                    p.pos += 6
+                    let cp = 65536 + ((hi - 55296) * 1024) + (lo - 56320)
+                    push_unicode_scalar(mut out, cp)?
+                } else {
+                    push_unicode_scalar(mut out, hi)?
+                }
+            } else {
+                fail JsonError { msg: "invalid JSON escape at offset ${p.pos}" }
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    fail JsonError { msg: "unterminated JSON string at offset ${start}" }
+}
+
+priv fn parse_array(mut p: Parser) -> u64 fails { JsonError } {
+    if p.depth >= MAX_JSON_DEPTH {
+        fail JsonError { msg: "JSON nesting depth exceeded" }
+    }
+    p.depth += 1
+    p.pos += 1
+    let local: Vec<u64> = []
+    skip_ws(mut p)
+    if peek(p) == .Some(93) {
+        p.pos += 1
+        p.depth -= 1
+        return push_node(mut p, .Array { start: 0, len: 0 })
+    }
+    loop {
+        let child = parse_value(mut p)?
+        local.push(child)
+        skip_ws(mut p)
+        match peek(p) {
+            .Some(44) => { p.pos += 1 }
+            .Some(93) => {
+                p.pos += 1
+                let start = p.items.len()
+                let len = local.len()
+                for id in local {
+                    p.items.push(id)
+                }
+                p.depth -= 1
+                return push_node(mut p, .Array { start, len })
+            }
+            _ => fail JsonError { msg: "expected ',' or ']' at offset ${p.pos}" }
+        }
+    }
+}
+
+priv fn parse_object(mut p: Parser) -> u64 fails { JsonError } {
+    if p.depth >= MAX_JSON_DEPTH {
+        fail JsonError { msg: "JSON nesting depth exceeded" }
+    }
+    p.depth += 1
+    p.pos += 1
+    let local: Vec<JsonField> = []
+    skip_ws(mut p)
+    if peek(p) == .Some(125) {
+        p.pos += 1
+        p.depth -= 1
+        return push_node(mut p, .Object { start: 0, len: 0 })
+    }
+    loop {
+        skip_ws(mut p)
+        let key = parse_string(mut p)?
+        skip_ws(mut p)
+        if peek(p) != .Some(58) {
+            fail JsonError { msg: "expected ':' at offset ${p.pos}" }
+        }
+        p.pos += 1
+        let val = parse_value(mut p)?
+        local.push(JsonField { key, val })
+        skip_ws(mut p)
+        match peek(p) {
+            .Some(44) => { p.pos += 1 }
+            .Some(125) => {
+                p.pos += 1
+                local.sort_by_key({ f => f.key.clone() })
+                if local.len() > 1 {
+                    for i in 1u64..local.len() {
+                        if local[i].key == local[i - 1].key {
+                            fail JsonError { msg: "duplicate JSON object key: ${local[i].key}" }
+                        }
+                    }
+                }
+                let start = p.fields.len()
+                let len = local.len()
+                Vec.append_move(mut p.fields, move local)
+                p.depth -= 1
+                return push_node(mut p, .Object { start, len })
+            }
+            _ => fail JsonError { msg: "expected ',' or '}' at offset ${p.pos}" }
+        }
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn parse_number(mut p: Parser) -> str fails { JsonError } {
+    let start = p.pos
+    if peek(p) == .Some(45) {
+        p.pos += 1
+    }
+    match peek(p) {
+        .Some(48) => {
+            p.pos += 1
+            if (peek(p)) is .Some(next) {
+                if is_digit(next) {
+                    fail JsonError { msg: "leading zero in JSON number at offset ${start}" }
+                }
+            }
+        }
+        .Some(d) if d >= 49 && d <= 57 => {
+            p.pos += 1
+            while (peek(p)) is .Some(next) {
+                if is_digit(next) { p.pos += 1 } else { break }
+            }
+        }
+        _ => fail JsonError { msg: "invalid JSON number at offset ${start}" }
+    }
+    if peek(p) == .Some(46) {
+        p.pos += 1
+        let frac_start = p.pos
+        while (peek(p)) is .Some(next) {
+            if is_digit(next) { p.pos += 1 } else { break }
+        }
+        if p.pos == frac_start {
+            fail JsonError { msg: "invalid JSON fraction at offset ${start}" }
+        }
+    }
+    if (peek(p)) is .Some(e) {
+        if e == 101 || e == 69 {
+            p.pos += 1
+            if (peek(p)) is .Some(s) {
+                if s == 43 || s == 45 { p.pos += 1 }
+            }
+            let exp_start = p.pos
+            while (peek(p)) is .Some(next) {
+                if is_digit(next) { p.pos += 1 } else { break }
+            }
+            if p.pos == exp_start {
+                fail JsonError { msg: "invalid JSON exponent at offset ${start}" }
+            }
+        }
+    }
+    let raw: view str = p.src[start..p.pos]
+    transfusion.json_num.canonicalize_number(raw.to_owned())
+}
+
+/// Normalizes any RFC 8259 number with exact arbitrary-precision exponent arithmetic.
+priv fn canonicalize_number(raw: str) -> str {
+    transfusion.json_num.canonicalize_number(raw)
+}
+
+/// Checks exact structural, order-insensitive equality between two parsed JSON trees.
+pub fn canonical_eq(a: JsonTree, b: JsonTree) -> bool {
+    node_eq(a, a.root, b, b.root)
+}
+
+priv fn node_eq(a: JsonTree, ai: u64, b: JsonTree, bi: u64) -> bool {
+    match a.nodes[ai] {
+        .Null => match b.nodes[bi] { .Null => true, _ => false }
+        .Bool { value: av } => match b.nodes[bi] { .Bool { value: bv } => av == bv, _ => false }
+        .Number { norm: an } => match b.nodes[bi] { .Number { norm: bn } => an == bn, _ => false }
+        .Str { value: av } => match b.nodes[bi] { .Str { value: bv } => av == bv, _ => false }
+        .Array { start: as0, len: al } => {
+            match b.nodes[bi] {
+                .Array { start: bs0, len: bl } => {
+                    if al != bl { return false }
+                    for i in 0u64..al {
+                        if !node_eq(a, a.items[as0 + i], b, b.items[bs0 + i]) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Object { start: as0, len: al } => {
+            match b.nodes[bi] {
+                .Object { start: bs0, len: bl } => {
+                    if al != bl { return false }
+                    for i in 0u64..al {
+                        if a.fields[as0 + i].key != b.fields[bs0 + i].key {
+                            return false
+                        }
+                        if !node_eq(a, a.fields[as0 + i].val, b, b.fields[bs0 + i].val) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+/// Returns the node kind tag string for a parsed object field lookup (helper for canary).
+pub fn object_get_unsigned_zero(tree: JsonTree, field: str) -> Result<bool, str> {
+    match tree.nodes[tree.root] {
+        .Object { start, len } => {
+            for i in 0u64..len {
+                if tree.fields[start + i].key == field {
+                    let vi = tree.fields[start + i].val
+                    match tree.nodes[vi] {
+                        .Number { norm } => {
+                            if norm.starts_with("-") {
+                                return .Err("lint JSON missing unsigned numeric '${field}' field")
+                            }
+                            return .Ok(norm == "0")
+                        }
+                        _ => return .Err("lint JSON missing unsigned numeric '${field}' field")
+                    }
+                }
+            }
+            .Err("lint JSON missing unsigned numeric '${field}' field")
+        }
+        _ => .Err("lint JSON root must be an object")
+    }
+}

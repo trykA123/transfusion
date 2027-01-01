@@ -1,0 +1,546 @@
+namespace transfusion.packs
+
+/// Declarative advisory metadata for historical Blood upgrade packs (`0.0.19+`).
+/// Never acts as a version ceiling; any valid semver >= 0.0.19 (including 0.0.31+, 0.1.x+) is supported dynamically.
+pub struct PackInfo {
+    pub version: str,
+    pub bridge: bool,
+    pub notes: str,
+}
+
+/// Declarative manifest patch rule scoped to a target version floor and dependency.
+pub struct ManifestRule {
+    pub id: str,
+    pub min_to: str,
+    pub dep_name: str,
+    pub add_cap: str,
+    pub requires_cap_widening: bool,
+    pub rationale: str,
+}
+
+/// Alert describing a silent runtime/API behavioral shift that still compiles cleanly.
+pub struct BehaviorAlert {
+    pub id: str,
+    pub dep: str,
+    pub since: str,
+    pub severity: str,
+    pub title: str,
+    pub detail: str,
+    pub action: str,
+    pub target_os: Option<str> = .None,
+}
+
+/// Parses a strict numeric `X.Y.Z` semver string into a `(major, minor, patch)` tuple.
+pub fn parse_semver_tuple(v: str) -> (u64, u64, u64) fails { transfusion.util.MsgError } {
+    transfusion.codemod.validate_semver(v)?
+    let parts = v.split(".")
+    let a = try { std.num.parse_u64(parts[0])? } catch { _ => fail transfusion.util.MsgError { msg: "invalid semver: ${v}" } }
+    let b = try { std.num.parse_u64(parts[1])? } catch { _ => fail transfusion.util.MsgError { msg: "invalid semver: ${v}" } }
+    let c = try { std.num.parse_u64(parts[2])? } catch { _ => fail transfusion.util.MsgError { msg: "invalid semver: ${v}" } }
+    (a, b, c)
+}
+
+/// Compares two numeric `X.Y.Z` strings strictly, failing on malformed or overflowing semver.
+pub fn compare_semver_strict(a: str, b: str) -> i32 fails { transfusion.util.MsgError } {
+    let ta = parse_semver_tuple(a)?
+    let tb = parse_semver_tuple(b)?
+    if ta.0 != tb.0 { return if ta.0 < tb.0 { -1 } else { 1 } }
+    if ta.1 != tb.1 { return if ta.1 < tb.1 { -1 } else { 1 } }
+    if ta.2 != tb.2 { return if ta.2 < tb.2 { -1 } else { 1 } }
+    0
+}
+
+/// Compares two numeric `X.Y.Z` strings, returning `-1`, `0`, or `1`.
+pub fn compare_semver(a: str, b: str) -> i32 {
+    let ra: Result<(u64, u64, u64), transfusion.util.MsgError> = try parse_semver_tuple(a)
+    let rb: Result<(u64, u64, u64), transfusion.util.MsgError> = try parse_semver_tuple(b)
+    let (Result.Ok(ta), Result.Ok(tb)) = (ra, rb) else {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    }
+    if ta.0 != tb.0 { return if ta.0 < tb.0 { -1 } else { 1 } }
+    if ta.1 != tb.1 { return if ta.1 < tb.1 { -1 } else { 1 } }
+    if ta.2 != tb.2 { return if ta.2 < tb.2 { -1 } else { 1 } }
+    0
+}
+
+/// Returns declarative advisory pack metadata covering Blood `0.0.19..0.0.30` (non-gating overlay for `0.0.19+`).
+pub fn known_packs() -> Vec<PackInfo> {
+    [
+        PackInfo { version: "0.0.19", bridge: false, notes: "pre-0.0.20 baseline; upgrading to 0.0.20+ adds std.sys.Clock requirement for sql.sqlite.Memory" },
+        PackInfo { version: "0.0.20", bridge: false, notes: "ownership fixes, private trait resolution, sql.sqlite.Memory Clock need, std.url.View" },
+        PackInfo { version: "0.0.21", bridge: false, notes: "view Vec/Bytes generic coercion and nested str-return expressions restored" },
+        PackInfo { version: "0.0.22", bridge: false, notes: "cross-package priv struct enforcement, callable (A) -> B std signatures, stat nlink" },
+        PackInfo { version: "0.0.23", bridge: false, notes: "store cache and UI/input polish ahead of 0.0.24 package split" },
+        PackInfo { version: "0.0.24", bridge: false, notes: "ui.motion/gpu/color split, explicit visibility, --read-only-store, lint schema_version 1" },
+        PackInfo { version: "0.0.25", bridge: false, notes: "ownership loop view_escapes fix, test_caps derive support, cold-check speedup" },
+        PackInfo { version: "0.0.26", bridge: false, notes: "otel.http split, Storable bounds, pattern field shorthand binding, std.bytes.Writer removed" },
+        PackInfo { version: "0.0.27", bridge: false, notes: "fork/scope stateful layer tightening and FFI bridge rules" },
+        PackInfo { version: "0.0.28", bridge: false, notes: "crypto.awslc/tls.awslc replacing openssl, otel default User-Agent, wheel easing" },
+        PackInfo { version: "0.0.29", bridge: false, notes: "impl/layer visibility removal, @sealed reserved, std.os.Libc effect, crypto.awslc .Random cap" },
+        PackInfo { version: "0.0.30", bridge: false, notes: "lent-local rebind check, grammar dispatch caps, AArch64 Clang 18+ floor" },
+    ]
+}
+
+/// Returns true when `ver` has declarative advisory notes in `known_packs()` (informational only, never a gate).
+pub fn is_known_pack_version(ver: str) -> bool {
+    for p in known_packs() {
+        if p.version == ver { return true }
+    }
+    false
+}
+
+/// Returns true when upgrading across `0.0.29` where `pub impl`, all-public `priv impl`,
+/// and `pub`/`priv` on `impl` methods or `layer` operations became hard compiler errors.
+pub fn needs_impl_visibility_codemod(from_ver: str, to_ver: str) -> bool {
+    compare_semver(from_ver, "0.0.29") < 0 && compare_semver(to_ver, "0.0.29") >= 0
+}
+
+/// Returns idempotent built-in `blood rewrite --pass` syntax passes for legacy `< 0.0.24` upgrades.
+pub fn legacy_syntax_passes_for(from_ver: str, to_ver: str) -> Vec<str> {
+    if compare_semver(from_ver, "0.0.24") < 0 && compare_semver(to_ver, "0.0.24") >= 0 {
+        ["namespace-semicolon", "callable-type", "attribute-syntax", "bare-match-variant"]
+    } else {
+        []
+    }
+}
+
+/// Returns true when upgrading from `< 0.0.24` where legacy `batches:` manifest fields may be dropped.
+pub fn needs_drop_batches_pass(from_ver: str, to_ver: str) -> bool {
+    compare_semver(from_ver, "0.0.24") < 0 && compare_semver(to_ver, "0.0.24") >= 0
+}
+
+/// Returns declarative manifest capability rules for known version transitions.
+pub fn manifest_rules() -> Vec<ManifestRule> {
+    [
+        ManifestRule {
+            id: "bsqlite_random_cap",
+            min_to: "0.0.26",
+            dep_name: "bsqlite",
+            add_cap: ".Random",
+            requires_cap_widening: true,
+            rationale: "bsqlite requires caps: [.Random] starting in 0.0.26+",
+        },
+        ManifestRule {
+            id: "sql_sqlite_random_cap",
+            min_to: "0.0.26",
+            dep_name: "sql.sqlite",
+            add_cap: ".Random",
+            requires_cap_widening: true,
+            rationale: "sql.sqlite requires caps: [.Random] starting in 0.0.26+",
+        },
+        ManifestRule {
+            id: "crypto_awslc_random_cap",
+            min_to: "0.0.29",
+            dep_name: "crypto.awslc",
+            add_cap: ".Random",
+            requires_cap_widening: true,
+            rationale: "crypto.awslc requires caps: [.Random] for OS-seeded DRBG starting in 0.0.29",
+        },
+    ]
+}
+
+/// Returns the catalog of silent behavioral shifts across Blood `0.0.19+`, filtered dynamically by `from < since <= to`.
+pub fn behavior_catalog() -> Vec<BehaviorAlert> {
+    [
+        BehaviorAlert {
+            id: "sqlite_memory_needs_clock",
+            dep: "sql",
+            since: "0.0.20",
+            severity: "warn",
+            title: "sql.sqlite.Memory requires std.sys.Clock starting in 0.0.20",
+            detail: "Blood 0.0.20 added a std.sys.Clock capability requirement on sql.sqlite.Memory layers.",
+            action: "Provide std.sys.Clock.Live or std.sys.Clock.Fixed alongside sql.sqlite.Memory in tests and services.",
+        },
+        BehaviorAlert {
+            id: "bsqlite_random_cap",
+            dep: "bsqlite",
+            since: "0.0.26",
+            severity: "high",
+            title: "bsqlite requires caps: [.Random] starting in 0.0.26+",
+            detail: "pkg/bsqlite requires .Random capability approval for temporary database file naming and PRNG seeding.",
+            action: "Add .Random to Dep { name: \"bsqlite\", caps: [..., .Random] } or re-run with --allow-cap-widening.",
+        },
+        BehaviorAlert {
+            id: "sql_sqlite_random_effect",
+            dep: "sql.sqlite",
+            since: "0.0.26",
+            severity: "high",
+            title: "sql.sqlite PoolDb / pool_migrate / mem_pool_open require std.sys.Random",
+            detail: "Blood 0.0.26+ added std.sys.Random capability and effect requirements to sql.sqlite and bsqlite.",
+            action: "Add .Random to Dep { name: \"sql.sqlite\", caps: [..., .Random] } and provide std.sys.Random.Live (or Random.Fixed in tests).",
+        },
+        BehaviorAlert {
+            id: "kv_sst_v4_rejects_v3",
+            dep: "kv",
+            since: "0.0.26",
+            severity: "warn",
+            title: "kv SST v4 rejects legacy v3 tables with Error.Corrupt",
+            detail: "Blood 0.0.26 upgraded pkg/kv SST files to v4; opening older v3 tables returns Error.Corrupt.",
+            action: "Compact or re-export existing v3 kv stores before deploying Blood 0.0.26+ binaries.",
+        },
+        BehaviorAlert {
+            id: "pg_pipeline_rx_bytes_strict",
+            dep: "pg",
+            since: "0.0.26",
+            severity: "warn",
+            title: "pg max_pipeline_rx_bytes = 0 is now strictly enforced",
+            detail: "Setting max_pipeline_rx_bytes to 0 no longer falls back to a default buffer limit.",
+            action: "Pass an explicit non-zero max_pipeline_rx_bytes limit when using pipelined pg queries.",
+        },
+        BehaviorAlert {
+            id: "otel_default_user_agent",
+            dep: "otel.http",
+            since: "0.0.28",
+            severity: "info",
+            title: "otel.http and otel.grpc send otel.USER_AGENT by default",
+            detail: "Requests without an explicit User-Agent header now include otel.USER_AGENT automatically.",
+            action: "Update tests asserting exact default header counts or supply a custom User-Agent header.",
+        },
+        BehaviorAlert {
+            id: "openssl_replaced_by_awslc",
+            dep: "crypto.openssl",
+            since: "0.0.28",
+            severity: "high",
+            title: "crypto.openssl removed in favor of crypto.awslc",
+            detail: "Blood 0.0.28 removed crypto.openssl.{Sys, Live}; use crypto.awslc.{Sys, Live} instead.",
+            action: "Replace crypto.openssl with crypto.awslc in package.blood and provide blocks.",
+        },
+        BehaviorAlert {
+            id: "tls_openssl_replaced_by_awslc",
+            dep: "tls.openssl",
+            since: "0.0.28",
+            severity: "high",
+            title: "tls.openssl removed in favor of tls.awslc",
+            detail: "Blood 0.0.28 removed tls.openssl.{Sys, Live}; use tls.awslc.{Sys, Live} instead.",
+            action: "Replace tls.openssl with tls.awslc in package.blood and provide blocks.",
+        },
+        BehaviorAlert {
+            id: "yaml_indent_zero_clamp",
+            dep: "yaml",
+            since: "0.0.29",
+            severity: "warn",
+            title: "yaml.EmitOptions.indent = 0 now clamps to 1",
+            detail: "Previously indent = 0 defaulted to 2 spaces; 0.0.29 clamps 0 to 1 space without a compile error.",
+            action: "Pass indent: 2 explicitly wherever 2-space YAML output is expected.",
+        },
+        BehaviorAlert {
+            id: "metrics_prefix_option",
+            dep: "metrics",
+            since: "0.0.29",
+            severity: "warn",
+            title: "metrics.Registry.Config.prefix is Option<str>",
+            detail: "Empty prefix strings now fail at runtime; absence should be expressed with .None.",
+            action: "Use .None instead of \"\" for unprefixed registries.",
+        },
+        BehaviorAlert {
+            id: "mcp_http_sse_limits",
+            dep: "mcp",
+            since: "0.0.29",
+            severity: "warn",
+            title: "mcp.http.Client.Config adds SSE byte caps and authority check",
+            detail: "Defaulted SSE frame/stream byte limits and strict authority validation may reject oversized or mismatched streams.",
+            action: "Review SSE buffer limits and configured HTTP authority against live endpoints.",
+        },
+        BehaviorAlert {
+            id: "toml_leap_second_day1",
+            dep: "toml",
+            since: "0.0.29",
+            severity: "warn",
+            title: "TOML local leap second 23:59:60 on day 1 rejected",
+            detail: "Local times specifying 23:59:60 on day 1 are now rejected at parse time.",
+            action: "Audit TOML fixtures and date parsers for synthetic leap-second timestamps.",
+        },
+        BehaviorAlert {
+            id: "decimal_hash_sign_scale",
+            dep: "decimal",
+            since: "0.0.29",
+            severity: "warn",
+            title: "decimal Hash now mixes sign and scale",
+            detail: "Values with equal numeric magnitude but different scale or -0 sign may hash differently if used as keys.",
+            action: "Normalize decimal values before storing them in Maps or Sets.",
+        },
+        BehaviorAlert {
+            id: "csv_stream_reader_eof",
+            dep: "csv",
+            since: "0.0.29",
+            severity: "info",
+            title: "csv.StreamReader keeps EOF final",
+            detail: "Calling read again after EOF consistently stays at EOF instead of resetting.",
+            action: "Verify streaming CSV loops stop cleanly on the first EOF.",
+        },
+        BehaviorAlert {
+            id: "bsqlite_macos_wal_sync",
+            dep: "bsqlite",
+            since: "0.0.29",
+            severity: "info",
+            title: "bsqlite macOS default WAL sync matches NORMAL",
+            detail: "macOS WAL default synchronization now matches NORMAL instead of FULL.",
+            action: "Set synchronous = FULL explicitly if crash-proof macOS commits are required.",
+            target_os: .Some("macos"),
+        },
+        BehaviorAlert {
+            id: "crypto_awslc_random_drbg",
+            dep: "crypto.awslc",
+            since: "0.0.29",
+            severity: "high",
+            title: "crypto.awslc requires caps: [.Random] for OS-seeded DRBG",
+            detail: "OS-seeded DRBG initialization requires explicit .Random capability approval.",
+            action: "Review security impact and re-run with --allow-cap-widening if approved.",
+        },
+        BehaviorAlert {
+            id: "grammar_tag_dispatch_limits",
+            dep: "grammar",
+            since: "0.0.30",
+            severity: "info",
+            title: "pkg/grammar enforces cumulative tag-dispatch limits",
+            detail: "Tag-dispatch compilation enforces 65,536 states and 262,144 suffixes, returning ERR_LIMIT when exceeded.",
+            action: "Split or simplify oversized exclude patterns if compilation returns ERR_LIMIT.",
+        },
+    ]
+}
+
+priv fn walk_member_dirs_recursive(
+    repo_canon: str,
+    rel_base: str,
+    mut seen: Set<str>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if (try transfusion.tx_journal.validate_dir_confined(repo_canon, rel_base)) is Result.Err(_) {
+        return
+    }
+    let abs_dir = std.path.join(repo_canon, rel_base)
+    let pkg_rel = "${rel_base}/package.blood"
+    if (try transfusion.tx_journal.validate_rel_confined(repo_canon, pkg_rel)) is Result.Ok(_) {
+        let pkg_abs = std.path.join(repo_canon, pkg_rel)
+        if transfusion.util.is_regular_nofollow(pkg_abs) {
+            if seen.insert(pkg_abs.clone()) { out.push(pkg_abs) }
+        }
+    }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(abs_dir)
+    let Result.Ok(entries) = entries_res else { return }
+    for e in entries {
+        if transfusion.util.should_skip_dir(e.name) { continue }
+        let child_rel = "${rel_base}/${e.name}"
+        let child_abs = std.path.join(repo_canon, child_rel)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(child_abs)
+        if (st_res) is Result.Ok(st) {
+            if st.kind == .Dir {
+                walk_member_dirs_recursive(repo_canon, child_rel, mut seen, mut out)
+            }
+        }
+    }
+}
+
+/// Expands workspace `members` patterns (`exact`, `*`, `**`, `dir/*`, `dir/**`) into confined `package.blood` paths.
+/// Fails closed if any member path escapes `repo_canon`, traverses a symlink ancestor, or uses an unsupported glob.
+pub fn workspace_member_manifests(
+    repo_canon: str,
+    root_ast: transfusion.manifest_ast.ManifestAst,
+) -> Vec<str> needs { std.sys.Fs } fails { transfusion.util.MsgError } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for m in root_ast.members {
+        let pat = m.value.trim()
+        if pat.is_empty() || pat.starts_with("/") || pat.contains("\\") {
+            fail transfusion.util.MsgError { msg: "unsafe workspace member pattern: ${pat}" }
+        }
+        for seg in pat.split("/") {
+            if seg == ".." {
+                fail transfusion.util.MsgError { msg: "refusing '..' in workspace member pattern: ${pat}" }
+            }
+        }
+        if pat == "*" {
+            let entries = try { std.sys.Fs.list(repo_canon)? } catch {
+                e => fail transfusion.util.MsgError { msg: "failed to list workspace root: ${transfusion.util.fmt_io_err(e)}" }
+            }
+            for e in entries {
+                if transfusion.util.should_skip_dir(e.name) { continue }
+                let child_abs = std.path.join(repo_canon, e.name)
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(child_abs)
+                let Result.Ok(st) = st_res else { continue }
+                if st.kind != .Dir { continue }
+                let pkg_rel = "${e.name}/package.blood"
+                if (try transfusion.tx_journal.validate_rel_confined(repo_canon, pkg_rel)) is Result.Err(_) { continue }
+                let p = std.path.join(repo_canon, pkg_rel)
+                if transfusion.util.is_regular_nofollow(p) {
+                    if seen.insert(p.clone()) { out.push(p) }
+                }
+            }
+        } else if pat == "**" {
+            let entries = try { std.sys.Fs.list(repo_canon)? } catch {
+                e => fail transfusion.util.MsgError { msg: "failed to list workspace root: ${transfusion.util.fmt_io_err(e)}" }
+            }
+            for e in entries {
+                if transfusion.util.should_skip_dir(e.name) { continue }
+                let child_abs = std.path.join(repo_canon, e.name)
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(child_abs)
+                let Result.Ok(st) = st_res else { continue }
+                if st.kind == .Dir {
+                    walk_member_dirs_recursive(repo_canon, e.name, mut seen, mut out)
+                }
+            }
+        } else if pat.ends_with("/**") {
+            let pref_v: view str = pat[0..pat.len() - 3]
+            let pref = pref_v.to_owned()
+            if pref.is_empty() || pref.contains("*") {
+                fail transfusion.util.MsgError { msg: "unsupported workspace member glob: ${pat}" }
+            }
+            transfusion.tx_journal.validate_dir_confined(repo_canon, pref)?
+            walk_member_dirs_recursive(repo_canon, pref, mut seen, mut out)
+        } else if pat.ends_with("/*") {
+            let pref_v: view str = pat[0..pat.len() - 2]
+            let pref = pref_v.to_owned()
+            if pref.is_empty() || pref.contains("*") {
+                fail transfusion.util.MsgError { msg: "unsupported workspace member glob: ${pat}" }
+            }
+            transfusion.tx_journal.validate_dir_confined(repo_canon, pref)?
+            let base = std.path.join(repo_canon, pref)
+            let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(base)
+            let Result.Ok(entries) = entries_res else { continue }
+            for e in entries {
+                if transfusion.util.should_skip_dir(e.name) { continue }
+                let pkg_rel = "${pref}/${e.name}/package.blood"
+                let chk: Result<(), transfusion.util.MsgError> = try transfusion.tx_journal.validate_rel_confined(repo_canon, pkg_rel)
+                if (chk) is Result.Err(_) { continue }
+                let p = std.path.join(repo_canon, pkg_rel)
+                if transfusion.util.is_regular_nofollow(p) {
+                    if seen.insert(p.clone()) { out.push(p) }
+                }
+            }
+        } else {
+            if pat.contains("*") {
+                fail transfusion.util.MsgError { msg: "unsupported workspace member glob: ${pat}" }
+            }
+            let pkg_rel = "${pat}/package.blood"
+            transfusion.tx_journal.validate_rel_confined(repo_canon, pkg_rel)?
+            let p = std.path.join(repo_canon, pkg_rel)
+            if transfusion.util.is_regular_nofollow(p) {
+                if seen.insert(p.clone()) { out.push(p) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn manifest_has_dep(ast: transfusion.manifest_ast.ManifestAst, dep_name: str) -> bool {
+    for d in ast.deps {
+        if d.name == dep_name { return true }
+    }
+    for d in ast.test_deps {
+        if d.name == dep_name { return true }
+    }
+    for g in ast.grants {
+        if g.via.len() > 0 && g.via[g.via.len() - 1].value == dep_name { return true }
+    }
+    false
+}
+
+priv fn manifest_has_dep_prefix(ast: transfusion.manifest_ast.ManifestAst, root_name: str) -> bool {
+    let dot_pref = "${root_name}."
+    for d in ast.deps {
+        if d.name == root_name || d.name.starts_with(dot_pref) { return true }
+    }
+    for d in ast.test_deps {
+        if d.name == root_name || d.name.starts_with(dot_pref) { return true }
+    }
+    for g in ast.grants {
+        if g.via.len() > 0 {
+            let last = g.via[g.via.len() - 1].value
+            if last == root_name || last.starts_with(dot_pref) { return true }
+        }
+    }
+    false
+}
+
+priv fn alert_matches_manifest(ast: transfusion.manifest_ast.ManifestAst, alert: BehaviorAlert) -> bool {
+    if manifest_has_dep(ast, alert.dep) { return true }
+    if alert.id == "otel_default_user_agent" {
+        return manifest_has_dep_prefix(ast, "otel")
+    }
+    false
+}
+
+priv fn os_name(os: std.os.Os) -> str {
+    match os {
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+}
+
+/// Evaluates applicable silent behavioral alerts for `(from_ver, to_ver]` against parsed deps,
+/// filtering OS-specific alerts to `os_filter` when `.Some(...)` is provided.
+pub fn evaluate_alerts_for_os(
+    from_ver: str,
+    to_ver: str,
+    ast: transfusion.manifest_ast.ManifestAst,
+    os_filter: Option<std.os.Os>,
+) -> Vec<BehaviorAlert> {
+    let out: Vec<BehaviorAlert> = []
+    for alert in behavior_catalog() {
+        let within_to = compare_semver(alert.since, to_ver) <= 0
+        let after_from = from_ver.is_empty() || compare_semver(from_ver, alert.since) < 0
+        let os_ok = match (alert.target_os, os_filter) {
+            (.Some(req), .Some(cur)) => req == os_name(cur)
+            _ => true
+        }
+        if within_to && after_from && os_ok && alert_matches_manifest(ast, alert) {
+            out.push(alert.clone())
+        }
+    }
+    out
+}
+
+/// Evaluates applicable silent behavioral alerts for `(from_ver, to_ver]` on the host OS.
+pub fn evaluate_alerts(
+    from_ver: str,
+    to_ver: str,
+    ast: transfusion.manifest_ast.ManifestAst,
+) -> Vec<BehaviorAlert> {
+    evaluate_alerts_for_os(from_ver, to_ver, ast, .Some(std.os.target()))
+}
+
+/// Computes manifest capability and structural edits (legacy Grant `source: .Blood`, direct `Dep`, and ALL terminal-`via` `Grant`s) for `(from_ver, to_ver]`.
+pub fn plan_pack_manifest_edits(
+    src: str,
+    ast: transfusion.manifest_ast.ManifestAst,
+    from_ver: str,
+    to_ver: str,
+) -> (Vec<transfusion.manifest_ast.TextEdit>, Vec<ManifestRule>) {
+    let edits: Vec<transfusion.manifest_ast.TextEdit> = []
+    let matched: Vec<ManifestRule> = []
+    // Blood 0.0.26+ requires explicit `source:` on every Grant entry (0.0.25 manifests omitted `source: .Blood`).
+    if compare_semver(to_ver, "0.0.26") >= 0 && (from_ver.is_empty() || compare_semver(from_ver, "0.0.26") < 0) {
+        let gsrc_eds = transfusion.manifest_ast.edit_add_missing_grant_sources(src, ast)
+        for ged in gsrc_eds {
+            edits.push(ged.clone())
+            matched.push(ManifestRule {
+                id: "add_grant_source",
+                min_to: "0.0.26",
+                dep_name: "grant",
+                add_cap: "",
+                requires_cap_widening: false,
+                rationale: "add required source: .Blood to legacy Grant entry for Blood 0.0.26+",
+            })
+        }
+    }
+    for rule in manifest_rules() {
+        let applies_to = compare_semver(to_ver, rule.min_to) >= 0
+        let crossed = from_ver.is_empty() || compare_semver(from_ver, rule.min_to) < 0
+        if !(applies_to && crossed) { continue }
+        if (transfusion.manifest_ast.edit_add_dep_cap(src, ast, rule.dep_name, rule.add_cap)) is .Some(ed) {
+            edits.push(ed)
+            matched.push(rule.clone())
+        }
+        let geds = transfusion.manifest_ast.edit_add_grant_caps(src, ast, rule.dep_name, rule.add_cap)
+        for ged in geds {
+            edits.push(ged.clone())
+            matched.push(rule.clone())
+        }
+    }
+    (edits, matched)
+}

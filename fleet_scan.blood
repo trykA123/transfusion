@@ -1,0 +1,452 @@
+namespace transfusion.fleet_scan
+
+
+pub struct RepoScanResult {
+    pub repo: str,
+    pub path: str,
+    pub manifest_kind: str,
+    pub toolchain: Option<str>,
+    pub deps: Vec<str>,
+    pub path_deps: Vec<str>,
+    pub git_deps: Vec<str>,
+    pub status: str,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub error_count: u64,
+    pub diagnostics: Vec<transfusion.fleet_diag.Diagnostic>,
+}
+
+pub struct FleetScanReport {
+    pub blood: str,
+    pub ok: bool,
+    pub frozen: bool,
+    pub offline: bool,
+    pub total_repos: u64,
+    pub passing_repos: u64,
+    pub failing_repos: u64,
+    pub missing_repos: u64,
+    pub has_cycle: bool,
+    pub repos: Vec<RepoScanResult>,
+    pub clusters: Vec<transfusion.fleet_diag.DiagnosticCluster>,
+    pub fix_order: Vec<transfusion.fleet_diag.FixOrderEntry>,
+}
+
+priv struct ManifestMeta {
+    package_name: Option<str>,
+    toolchain: Option<str>,
+    deps: Set<str>,
+    path_deps: Set<str>,
+    git_deps: Set<str>,
+}
+
+priv fn extract_quoted_list(text: str, key: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let .Some(idx) = transfusion.util.find_opt(text, key) else { return items }
+    let r1: view str = text[idx + key.len()..text.len()]
+    let r1s = r1.trim_start_view().to_owned()
+    if !r1s.starts_with(":") { return items }
+    let r2: view str = r1s[1..r1s.len()]
+    let r2s = r2.trim_start_view().to_owned()
+    if !r2s.starts_with("[") { return items }
+    let body_all: view str = r2s[1..r2s.len()]
+    let body_s = body_all.to_owned()
+    let .Some(close) = transfusion.util.find_opt(body_s, "]") else { return items }
+    let body_v: view str = body_s[0..close]
+    let body = body_v.to_owned()
+    let pos: u64 = 0
+    while (transfusion.util.find_from_opt(body, "\"", pos)) is .Some(q1) {
+        let .Some(q2) = transfusion.util.find_from_opt(body, "\"", q1 + 1) else { break }
+        let elem: view str = body[q1 + 1..q2]
+        items.push(elem.to_owned())
+        pos = q2 + 1
+    }
+    items
+}
+
+priv fn expand_member_pattern(repo_dir: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if pattern.ends_with("/*") {
+        let pref_v: view str = pattern[0..pattern.len() - 2]
+        let base = std.path.join(repo_dir, pref_v.to_owned())
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(base)
+        let Result.Ok(entries) = entries_res else { return [] }
+        let dirs: Vec<str> = []
+        for e in entries {
+            let p = std.path.join(base, e.name)
+            if transfusion.util.is_dir(p) && transfusion.util.is_regular_nofollow(std.path.join(p, "package.blood")) {
+                dirs.push(p)
+            }
+        }
+        dirs.sort()
+        return dirs
+    }
+    [std.path.join(repo_dir, pattern)]
+}
+
+priv fn skip_comment_or_str(s: str, i: u64) -> Option<u64> {
+    let n = s.len()
+    if i >= n { return .None }
+    let b = s.byte(i)
+    if b == 47 && i + 1 < n && s.byte(i + 1) == 47 {
+        let j = i + 2
+        while j < n && s.byte(j) != 10 { j += 1 }
+        return .Some(j)
+    }
+    if b == 47 && i + 1 < n && s.byte(i + 1) == 42 {
+        let j = i + 2
+        while j + 1 < n && !(s.byte(j) == 42 && s.byte(j + 1) == 47) { j += 1 }
+        return .Some(if j + 2 <= n { j + 2 } else { n })
+    }
+    if b == 34 {
+        let j = i + 1
+        while j < n {
+            if s.byte(j) == 92 { j = if j + 2 <= n { j + 2 } else { n }; continue }
+            if s.byte(j) == 34 { return .Some(j + 1) }
+            j += 1
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn find_matching_brace(s: str, open_after: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 1
+    let i = open_after
+    while i < n {
+        if (skip_comment_or_str(s, i)) is .Some(next) { i = next; continue }
+        let b = s.byte(i)
+        if b == 123 { depth += 1 }
+        else if b == 125 {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_deps_from_manifest(text: str, base_dir: str, mut meta: ManifestMeta) needs { std.sys.Fs } {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if (skip_comment_or_str(text, i)) is .Some(next) { i = next; continue }
+        let before_ok = i == 0 || !transfusion.util.is_ident_byte(text.byte(i - 1))
+        if before_ok && transfusion.util.starts_with_at(text, i, "Dep") {
+            let j = i + 3
+            while j < n {
+                if transfusion.util.is_ascii_ws(text.byte(j)) { j += 1 }
+                else if (skip_comment_or_str(text, j)) is .Some(next) { j = next }
+                else { break }
+            }
+            if j < n && text.byte(j) == 123 {
+                if (find_matching_brace(text, j + 1)) is .Some(end_pos) {
+                    let block_v: view str = text[j + 1..end_pos]
+                    let block = block_v.to_owned()
+                    // Git URL always takes precedence over `path:` (subpackage inside a git repo).
+                    if (transfusion.util.extract_manifest_field(block, "git")) is .Some(url) {
+                        let _ = meta.git_deps.insert(url)
+                    } else if (transfusion.util.extract_manifest_field(block, "url")) is .Some(url) {
+                        let _ = meta.git_deps.insert(url)
+                    } else if (transfusion.util.extract_manifest_field(block, "repo")) is .Some(url) {
+                        let _ = meta.git_deps.insert(url)
+                    } else if (transfusion.util.extract_manifest_field(block, "path")) is .Some(p) {
+                        let abs = std.path.join(base_dir, p)
+                        let _ = meta.path_deps.insert(transfusion.util.canonicalize_or(abs))
+                    } else if (transfusion.util.extract_manifest_field(block, "name")) is .Some(name) {
+                        let _ = meta.deps.insert(name)
+                    }
+                    i = end_pos + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn inspect_manifest(repo_dir: str) -> (str, ManifestMeta) needs { std.sys.Fs } {
+    let meta = ManifestMeta {
+        package_name: .None,
+        toolchain: .None,
+        deps: Set.new(),
+        path_deps: Set.new(),
+        git_deps: Set.new(),
+    }
+    let ws_path = std.path.join(repo_dir, "workspace.blood")
+    let pkg_path = std.path.join(repo_dir, "package.blood")
+    if transfusion.util.is_regular_nofollow(ws_path) {
+        if (transfusion.util.read_regular_text_nofollow(ws_path)) is .Some(text) {
+            meta.toolchain = transfusion.util.extract_manifest_field(text, "toolchain")
+            parse_deps_from_manifest(text, repo_dir, mut meta)
+            let members = extract_quoted_list(text, "members")
+            for member in members {
+                let m_dirs = expand_member_pattern(repo_dir, member)
+                for m_dir in m_dirs {
+                    let m_pkg = std.path.join(m_dir, "package.blood")
+                    if (transfusion.util.read_regular_text_nofollow(m_pkg)) is .Some(m_text) {
+                        parse_deps_from_manifest(m_text, m_dir, mut meta)
+                    }
+                }
+            }
+        }
+        return ("workspace", meta)
+    }
+    if transfusion.util.is_regular_nofollow(pkg_path) {
+        if (transfusion.util.read_regular_text_nofollow(pkg_path)) is .Some(text) {
+            meta.package_name = transfusion.util.extract_manifest_field(text, "name")
+            meta.toolchain = transfusion.util.extract_manifest_field(text, "toolchain")
+            parse_deps_from_manifest(text, repo_dir, mut meta)
+        }
+        return ("package", meta)
+    }
+    ("none", meta)
+}
+
+priv fn sorted_set_vec(s: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in s.items_view() { out.push(item.clone()) }
+    out.sort()
+    out
+}
+
+/// Scans repositories strictly read-only with mandatory isolated scratch `--db`, `--frozen`, `--offline`
+/// and optional explicit `--alias dep=repo` git dependency mappings.
+pub fn run_fleet_scan_with_aliases(
+    blood: str,
+    repo_dirs: [str],
+    timeout_secs: u64,
+    aliases: [(str, str)],
+) -> FleetScanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { transfusion.util.MsgError } {
+    let results: Vec<RepoScanResult> = []
+    let pkg_names: Map<str, str> = Map.new()
+    let eff_secs = if timeout_secs == 0 { 1 } else { timeout_secs }
+    let timeout_ns = transfusion.util.secs_to_ns(eff_secs)
+
+    for dir in repo_dirs {
+        let repo_name = transfusion.util.path_file_name(dir)
+        if !transfusion.util.is_dir(dir) {
+            let d = transfusion.fleet_diag.Diagnostic {
+                repo: repo_name.clone(),
+                code: "missing_repo",
+                file: .None,
+                line: .None,
+                message: "repo directory does not exist: ${dir}",
+                raw: "missing repo: ${dir}",
+            }
+            results.push(RepoScanResult {
+                repo: repo_name,
+                path: dir.clone(),
+                manifest_kind: "none",
+                toolchain: .None,
+                deps: [],
+                path_deps: [],
+                git_deps: [],
+                status: "missing",
+                exit_code: .None,
+                duration_ms: 0,
+                error_count: 1,
+                diagnostics: [d],
+            })
+            continue
+        }
+        let canon_dir = transfusion.util.canonicalize_or(dir)
+        let (manifest_kind, meta) = inspect_manifest(canon_dir)
+        if (meta.package_name) is .Some(pkg) {
+            pkg_names.insert(canon_dir.clone(), pkg)
+        }
+        let db = try { transfusion.util.make_temp_dir("bm-fleet-db")? } catch { e => fail transfusion.util.MsgError { msg: "failed to allocate isolated scratch --db: ${transfusion.util.fmt_io_err(e)}" } }
+        defer { std.r#test.TempDir.close_quiet(move db) }
+        let args: Vec<str> = ["check", "--frozen", "--offline", "--db", std.r#test.TempDir.path(db), "--format=json"]
+        let run_res: Result<transfusion.util.RunOutput, str> = try { Result.Ok(transfusion.util.run_blood_timeout(blood, args.view_of(), canon_dir, timeout_ns)?) } catch { e => Result.Err(transfusion.util.fmt_io_err(e)) }
+        let status = "fail"
+        let exit_code: Option<i32> = .None
+        let duration_ms: u64 = 0
+        let diagnostics: Vec<transfusion.fleet_diag.Diagnostic> = []
+        match run_res {
+            Result.Ok(out) => {
+                duration_ms = out.duration_us / 1000
+                if out.timed_out {
+                    status = "timeout"
+                    diagnostics.push(transfusion.fleet_diag.Diagnostic { repo: repo_name.clone(), code: "timeout", file: .None, line: .None, message: "blood check timed out after ${timeout_secs}s", raw: "timeout after ${timeout_secs}s" })
+                } else if out.stdout_truncated || out.stderr_truncated {
+                    status = "error"
+                    diagnostics.push(transfusion.fleet_diag.Diagnostic { repo: repo_name.clone(), code: "truncated_output", file: .None, line: .None, message: "blood check output truncated", raw: "output truncated" })
+                } else {
+                    exit_code = out.exit_code
+                    diagnostics = transfusion.fleet_diag.parse_check_output(repo_name, out.stdout, out.stderr)
+                    status = if out.exit_code == .Some(0) { "pass" } else { "fail" }
+                }
+            }
+            Result.Err(msg) => {
+                status = "error"
+                diagnostics.push(transfusion.fleet_diag.Diagnostic { repo: repo_name.clone(), code: "spawn_error", file: .None, line: .None, message: "failed to run ${blood}: ${msg}", raw: msg })
+            }
+        }
+        let error_count: u64 = if status == "pass" { 0 } else if diagnostics.len() > 0 { diagnostics.len() } else { 1 }
+        results.push(RepoScanResult {
+            repo: repo_name,
+            path: canon_dir,
+            manifest_kind,
+            toolchain: meta.toolchain,
+            deps: sorted_set_vec(meta.deps),
+            path_deps: sorted_set_vec(meta.path_deps),
+            git_deps: sorted_set_vec(meta.git_deps),
+            status,
+            exit_code,
+            duration_ms,
+            error_count,
+            diagnostics,
+        })
+    }
+
+    let passing_repos: u64 = 0
+    let missing_repos: u64 = 0
+    let all_diags: Vec<transfusion.fleet_diag.Diagnostic> = []
+    let edge_inputs: Vec<transfusion.fleet_diag.RepoEdgeInput> = []
+    for r in results {
+        if r.status == "pass" { passing_repos += 1 }
+        else if r.status == "missing" { missing_repos += 1 }
+        for d in r.diagnostics { all_diags.push(d.clone()) }
+        edge_inputs.push(transfusion.fleet_diag.RepoEdgeInput {
+            repo: r.repo.clone(),
+            path: r.path.clone(),
+            error_count: r.error_count,
+            deps: r.deps.clone(),
+            path_deps: r.path_deps.clone(),
+            git_deps: r.git_deps.clone(),
+        })
+    }
+    let failing_repos = results.len() - passing_repos - missing_repos
+    let clusters = transfusion.fleet_diag.cluster_diagnostics(all_diags.view_of())
+    let (fix_order, has_cycle) = transfusion.fleet_diag.compute_fix_order_with_aliases(edge_inputs.view_of(), pkg_names, aliases)
+    let ok = failing_repos == 0 && missing_repos == 0 && !has_cycle
+
+    FleetScanReport {
+        blood: blood.clone(),
+        ok,
+        frozen: true,
+        offline: true,
+        total_repos: results.len(),
+        passing_repos,
+        failing_repos,
+        missing_repos,
+        has_cycle,
+        repos: results,
+        clusters,
+        fix_order,
+    }
+}
+
+/// Formats a concise human-readable summary of a `FleetScanReport`.
+pub fn format_human(report: FleetScanReport) -> str {
+    let out = "fleet-scan: ok=${report.ok} total=${report.total_repos} pass=${report.passing_repos} fail=${report.failing_repos} missing=${report.missing_repos} clusters=${report.clusters.len()} cycle=${report.has_cycle}\n"
+    let lim = if report.clusters.len() < 10 { report.clusters.len() } else { 10 }
+    for i in 0u64..lim {
+        let c = report.clusters[i]
+        out.push("  cluster (x${c.count} in ${std.text.join(c.repos, ",")}): ${c.key}\n")
+    }
+    out.push("  fix_order:\n")
+    for e in report.fix_order {
+        out.push("    - ${e.repo} (deps=${e.depends_on.len()} errs=${e.error_count} downstream=${e.downstream_dependents})\n")
+    }
+    out
+}
+
+priv fn push_diag_json(mut b: std.bytes.Bytes, depth: u64, d: transfusion.fleet_diag.Diagnostic) {
+    transfusion.json_emit.indent(mut b, depth); b.push_str("{\n")
+    transfusion.json_emit.key(mut b, depth + 1, "repo"); transfusion.json_emit.val_str(mut b, d.repo); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "code"); transfusion.json_emit.val_str(mut b, d.code); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "file"); transfusion.json_emit.val_opt_str(mut b, d.file); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "line"); transfusion.json_emit.val_opt_u64(mut b, d.line); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "message"); transfusion.json_emit.val_str(mut b, d.message); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, depth + 1, "raw"); transfusion.json_emit.val_str(mut b, d.raw); transfusion.json_emit.end_field(mut b, false)
+    transfusion.json_emit.indent(mut b, depth); b.push_str("}")
+}
+
+priv fn push_diag_array(mut b: std.bytes.Bytes, depth: u64, xs: [transfusion.fleet_diag.Diagnostic]) {
+    if xs.len() == 0 { b.push_str("[]"); return }
+    b.push_str("[\n")
+    for i in 0u64..xs.len() {
+        push_diag_json(mut b, depth + 1, xs[i])
+        b.push_str(if i + 1 < xs.len() { ",\n" } else { "\n" })
+    }
+    transfusion.json_emit.indent(mut b, depth); b.push_str("]")
+}
+
+/// Encodes a `FleetScanReport` as pretty 2-space JSON matching the Rust schema.
+pub fn to_json(report: FleetScanReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    transfusion.json_emit.key(mut b, 1, "blood"); transfusion.json_emit.val_str(mut b, report.blood); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "ok"); transfusion.json_emit.val_bool(mut b, report.ok); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "frozen"); transfusion.json_emit.val_bool(mut b, report.frozen); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "offline"); transfusion.json_emit.val_bool(mut b, report.offline); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "total_repos"); transfusion.json_emit.val_u64(mut b, report.total_repos); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "passing_repos"); transfusion.json_emit.val_u64(mut b, report.passing_repos); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "failing_repos"); transfusion.json_emit.val_u64(mut b, report.failing_repos); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "missing_repos"); transfusion.json_emit.val_u64(mut b, report.missing_repos); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "has_cycle"); transfusion.json_emit.val_bool(mut b, report.has_cycle); transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "repos")
+    if report.repos.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.repos.len() {
+            let r = report.repos[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "repo"); transfusion.json_emit.val_str(mut b, r.repo); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "path"); transfusion.json_emit.val_str(mut b, r.path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "manifest_kind"); transfusion.json_emit.val_str(mut b, r.manifest_kind); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "toolchain"); transfusion.json_emit.val_opt_str(mut b, r.toolchain); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "deps"); transfusion.json_emit.val_str_array(mut b, 3, r.deps.view_of()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "path_deps"); transfusion.json_emit.val_str_array(mut b, 3, r.path_deps.view_of()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "git_deps"); transfusion.json_emit.val_str_array(mut b, 3, r.git_deps.view_of()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "status"); transfusion.json_emit.val_str(mut b, r.status); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "exit_code"); transfusion.json_emit.val_opt_i32(mut b, r.exit_code); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "duration_ms"); transfusion.json_emit.val_u64(mut b, r.duration_ms); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "error_count"); transfusion.json_emit.val_u64(mut b, r.error_count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "diagnostics"); push_diag_array(mut b, 3, r.diagnostics.view_of()); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.repos.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "clusters")
+    if report.clusters.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.clusters.len() {
+            let c = report.clusters[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "key"); transfusion.json_emit.val_str(mut b, c.key); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "code"); transfusion.json_emit.val_str(mut b, c.code); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "count"); transfusion.json_emit.val_u64(mut b, c.count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "repos"); transfusion.json_emit.val_str_array(mut b, 3, c.repos.view_of()); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "samples"); push_diag_array(mut b, 3, c.samples.view_of()); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.clusters.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, true)
+    transfusion.json_emit.key(mut b, 1, "fix_order")
+    if report.fix_order.len() == 0 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0u64..report.fix_order.len() {
+            let e = report.fix_order[i]
+            transfusion.json_emit.indent(mut b, 2); b.push_str("{\n")
+            transfusion.json_emit.key(mut b, 3, "repo"); transfusion.json_emit.val_str(mut b, e.repo); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "path"); transfusion.json_emit.val_str(mut b, e.path); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "error_count"); transfusion.json_emit.val_u64(mut b, e.error_count); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "downstream_dependents"); transfusion.json_emit.val_u64(mut b, e.downstream_dependents); transfusion.json_emit.end_field(mut b, true)
+            transfusion.json_emit.key(mut b, 3, "depends_on"); transfusion.json_emit.val_str_array(mut b, 3, e.depends_on.view_of()); transfusion.json_emit.end_field(mut b, false)
+            transfusion.json_emit.indent(mut b, 2); b.push_str(if i + 1 < report.fix_order.len() { "},\n" } else { "}\n" })
+        }
+        transfusion.json_emit.indent(mut b, 1); b.push_str("]")
+    }
+    transfusion.json_emit.end_field(mut b, false)
+    b.push_str("}")
+    transfusion.json_emit.finish(move b)
+}

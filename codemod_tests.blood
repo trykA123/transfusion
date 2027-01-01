@@ -1,0 +1,350 @@
+namespace transfusion.codemod
+
+test "codemod_validate_semver_rejects_leading_zeros" {
+    let ok: Result<(), transfusion.util.MsgError> = try validate_semver("0.0.28")
+    assert (ok) is Result.Ok(_)
+    let bad1: Result<(), transfusion.util.MsgError> = try validate_semver("0.00.28")
+    assert (bad1) is Result.Err(_)
+    let bad2: Result<(), transfusion.util.MsgError> = try validate_semver("01.0.0")
+    assert (bad2) is Result.Err(_)
+    let bad3: Result<(), transfusion.util.MsgError> = try validate_semver("v0.0.28")
+    assert (bad3) is Result.Err(_)
+    let bad4: Result<(), transfusion.util.MsgError> = try validate_semver("0.0")
+    assert (bad4) is Result.Err(_)
+}
+
+test "codemod_rewrite_is_comment_and_string_aware" {
+    let src = "// toolchain: \"0.0.27\"\nlet s = \"toolchain: \\\"0.0.27\\\"\"\nPackage { name: \"x\", my_toolchain: \"0.0.27\", toolchain: \"0.0.27\" }\n"
+    let (out, count) = rewrite_toolchain_field(src, "0.0.27", "0.0.28")
+    assert count == 1
+    assert out.contains("// toolchain: \"0.0.27\"")
+    assert out.contains("my_toolchain: \"0.0.27\"")
+    assert out.contains("toolchain: \"0.0.28\"")
+}
+
+test "codemod_dry_run_and_rollback_on_failed_check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-test")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let manifest_p = std.path.join(root, "package.blood")
+        let orig = "Package { name: \"demo\", toolchain: \"0.0.27\" }\n"
+        transfusion.util.write_text_file(manifest_p, orig)?
+
+        let dry = run_codemod(root, "0.0.27", "0.0.28", .None, false)?
+        assert dry.ok
+        assert !dry.apply
+        assert dry.edits.len() == 1
+        assert !dry.edits[0].applied
+        assert std.sys.Fs.read_text(manifest_p)? == orig
+
+        let fail_rep = run_codemod(root, "0.0.27", "0.0.28", .Some("false"), true)?
+        assert !fail_rep.ok
+        assert fail_rep.rolled_back
+        assert fail_rep.rollback_errors.len() == 0
+        assert !fail_rep.edits[0].applied
+        assert std.sys.Fs.read_text(manifest_p)? == orig
+
+        let ok_rep = run_codemod(root, "0.0.27", "0.0.28", .Some("true"), true)?
+        assert ok_rep.ok
+        assert !ok_rep.rolled_back
+        assert ok_rep.edits[0].applied
+        assert std.sys.Fs.read_text(manifest_p)?.contains("toolchain: \"0.0.28\"")
+    }
+}
+
+test "codemod_preserves_file_mode_across_apply_and_rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-mode")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let manifest_p = std.path.join(root, "package.blood")
+        let orig = "Package { name: \"demo\", toolchain: \"0.0.27\" }\n"
+        transfusion.util.write_text_file(manifest_p, orig)?
+        let fd = std.sys.Fs.open(manifest_p, std.sys.OpenHow.ReadWrite)?
+        let cm_res: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 436u32)
+        std.sys.Fs.close(move fd)?
+        assert (cm_res) is Result.Ok(_)
+
+        let fail_rep = run_codemod(root, "0.0.27", "0.0.28", .Some("false"), true)?
+        assert !fail_rep.ok
+        assert fail_rep.rolled_back
+        let st_rb = std.sys.Fs.stat(manifest_p)?
+        assert (st_rb.mode.to_u32() & 4095u32) == 436u32
+
+        let ok_rep = run_codemod(root, "0.0.27", "0.0.28", .Some("true"), true)?
+        assert ok_rep.ok
+        let st_ok = std.sys.Fs.stat(manifest_p)?
+        assert (st_ok.mode.to_u32() & 4095u32) == 436u32
+    }
+}
+
+test "codemod_verify_confined_regular_rejects_symlink_and_escape" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-conf")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        let out_file = std.path.join(outside, "package.blood")
+        transfusion.util.write_text_file(out_file, "x")?
+        let repo_canon = std.sys.Fs.resolve(repo)?
+        let esc_res: Result<(), transfusion.util.MsgError> = try transfusion.util.verify_confined_regular(repo_canon, out_file)
+        assert (esc_res) is Result.Err(_)
+
+        let link_p = std.path.join(repo, "package.blood")
+        std.sys.Fs.symlink(out_file, link_p)?
+        let sym_res: Result<(), transfusion.util.MsgError> = try transfusion.util.verify_confined_regular(repo_canon, link_p)
+        assert (sym_res) is Result.Err(_)
+    }
+}
+
+test "codemod_rolls_back_first_manifest_when_second_fails_confinement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-rb2")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        let m1 = std.path.join(repo, "package.blood")
+        let m2 = std.path.join(outside, "package.blood")
+        let orig = "Package { name: \"p\", toolchain: \"0.0.27\" }\n"
+        let upd = "Package { name: \"p\", toolchain: \"0.0.28\" }\n"
+        transfusion.util.write_text_file(m1, orig)?
+        transfusion.util.write_text_file(m2, orig)?
+        let repo_canon = std.sys.Fs.resolve(repo)?
+        let ctx = ApplyCtx { repo: repo.clone(), repo_canon, from: "0.0.27", to: "0.0.28" }
+        let planned: Vec<PlannedEdit> = [
+            PlannedEdit { path: m1.clone(), orig_bytes: std.bytes.of_str(orig), orig_mode: 420u32, updated: upd.clone(), replacements: 1 },
+            PlannedEdit { path: m2.clone(), orig_bytes: std.bytes.of_str(orig), orig_mode: 420u32, updated: upd, replacements: 1 },
+        ]
+        let res: Result<CodemodReport, transfusion.util.MsgError> = try apply_and_verify(ctx, planned.view_of(), .None, .None)
+        assert (res) is Result.Err(_)
+        assert std.sys.Fs.read_text(m1)? == orig
+        assert std.sys.Fs.read_text(m2)? == orig
+    }
+}
+
+test "codemod_preserves_exact_0000_mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-m0")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let target = std.path.join(root, "zero.blood")
+        transfusion.util.write_atomic_mode(target, std.bytes.of_str("zero").view_of(), .Some(0u32))?
+        let m = transfusion.util.file_mode_or_default(target)?
+        assert m == 0u32
+    }
+}
+
+test "codemod_strip_legacy_impl_visibility_token_safe" {
+    let src = "// pub impl Fake for Comment { pub fn nope() {} }\n"
+    src.push("namespace demo\n")
+    src.push("pub struct Item { pub n: u64 }\n")
+    src.push("pub fn helper() -> str {\n")
+    src.push("    let s = \"pub impl Foo { pub fn bar() {} }\"\n")
+    src.push(r#"    let interp = "a ${std.text.show("pub impl")} b""#)
+    src.push("\n")
+    src.push("    let raw = r#\"priv impl Bar { priv fn baz() {} }\"#\n")
+    src.push("    let ml = \"\"\"pub impl Multi { pub fn m() {} }\"\"\"\n")
+    src.push("    s\n")
+    src.push("}\n")
+    src.push("@derive(Copy)\n")
+    src.push("pub impl std.Show for Item {\n")
+    src.push("    /// Show item\n")
+    src.push("    pub fn show(x: Item, mut s: str) {\n")
+    src.push("        let inner = \"pub fn inner() {}\"\n")
+    src.push(r#"        s.push("${x.n}${inner}")"#)
+    src.push("\n")
+    src.push("    }\n")
+    src.push("}\n")
+    src.push("priv impl std.Eq for Item {\n")
+    src.push("    priv fn eq(a: Item, b: Item) -> bool { a.n == b.n }\n")
+    src.push("}\n")
+    src.push("pub layer Mem(cfg: Item = Item { n: 1 }): Svc needs { std.sys.Fs } fails { std.sys.IoError } {\n")
+    src.push("    pub fn get(k: str) -> str { k.clone() }\n")
+    src.push("    priv fn put(k: str) {}\n")
+    src.push("}\n")
+
+    let (out, count) = strip_legacy_impl_visibility(src)
+    assert count == 6
+    assert out.contains("// pub impl Fake for Comment { pub fn nope() {} }")
+    assert out.contains("pub struct Item { pub n: u64 }")
+    assert out.contains("pub fn helper() -> str {")
+    assert out.contains("\"pub impl Foo { pub fn bar() {} }\"")
+    assert out.contains("r#\"priv impl Bar { priv fn baz() {} }\"#")
+    assert out.contains("\"\"\"pub impl Multi { pub fn m() {} }\"\"\"")
+    assert out.contains("@derive(Copy)\nimpl std.Show for Item {")
+    assert out.contains("    /// Show item\n    fn show(x: Item, mut s: str) {")
+    assert out.contains("let inner = \"pub fn inner() {}\"")
+    assert out.contains("\nimpl std.Eq for Item {\n    fn eq(a: Item, b: Item) -> bool")
+    assert out.contains("pub layer Mem(cfg: Item = Item { n: 1 }): Svc needs { std.sys.Fs } fails { std.sys.IoError } {\n    fn get(k: str) -> str { k.clone() }\n    fn put(k: str) {}\n}")
+
+    // Idempotent on second pass.
+    let (out2, count2) = strip_legacy_impl_visibility(out)
+    assert count2 == 0
+    assert out2 == out
+}
+
+test "codemod_preserves_private_impl_and_handles_dollar_escape_and_block_comments" {
+    let src = "namespace demo\n"
+    src.push("pub struct PublicType { pub n: u64 }\n")
+    src.push("priv struct PrivateType { n: u64 }\n")
+    src.push("priv trait PrivateTrait { fn ping(x: Self) -> bool }\n")
+    src.push("pub struct Wrap<T> { pub v: T }\n")
+    src.push("/* pub impl BlockComment { pub fn nope() {} } */\n")
+    src.push("pub fn dollar_escapes() -> str {\n")
+    src.push(r#"    let a = "$${\"pub impl Fake { pub fn nope() {} }\"""#)
+    src.push("\n")
+    src.push(r#"    let b = """$${pub impl MultiFake { pub fn nope() {} }""""#)
+    src.push("\n")
+    src.push("    let c = r##\"pub impl RawFake { pub fn nope() {} }\"##\n")
+    src.push("    a\n")
+    src.push("}\n")
+    // Private target type -> MUST preserve `priv impl`, still strip `pub fn` inside body.
+    src.push("priv impl std.Show for PrivateType {\n")
+    src.push("    pub fn show(x: PrivateType, mut s: str) { std.text.push_u64(mut s, x.n) }\n")
+    src.push("}\n")
+    // Private trait -> MUST preserve `priv impl`.
+    src.push("priv impl PrivateTrait for PublicType {\n")
+    src.push("    priv fn ping(x: PublicType) -> bool { x.n > 0 }\n")
+    src.push("}\n")
+    // Private type argument inside public generic -> MUST preserve `priv impl`.
+    src.push("priv impl std.Show for Wrap<PrivateType> {\n")
+    src.push("    fn show(x: Wrap<PrivateType>, mut s: str) { std.text.push_u64(mut s, x.v.n) }\n")
+    src.push("}\n")
+    // Private bound on generic param -> MUST preserve `priv impl`.
+    src.push("priv impl<T: PrivateTrait> std.Show for Wrap<T> {\n")
+    src.push("    fn show(x: Wrap<T>, mut s: str) { s.push(\"w\") }\n")
+    src.push("}\n")
+    // Unresolved/external type -> MUST preserve `priv impl`.
+    src.push("priv impl std.Show for ExternalUnknown {\n")
+    src.push("    fn show(x: ExternalUnknown, mut s: str) { s.push(\"e\") }\n")
+    src.push("}\n")
+    // Provably all-public -> strips `priv`.
+    src.push("priv impl std.Eq for PublicType {\n")
+    src.push("    priv fn eq(a: PublicType, b: PublicType) -> bool { a.n == b.n }\n")
+    src.push("}\n")
+
+    let (out, count) = strip_legacy_impl_visibility(src)
+    // Expect 4 edits: pub fn show, priv fn ping, priv impl (all-public), priv fn eq.
+    assert count == 4
+    assert out.contains("/* pub impl BlockComment { pub fn nope() {} } */")
+    assert out.contains(r#""$${\"pub impl Fake { pub fn nope() {} }\"""#)
+    assert out.contains(r#""""$${pub impl MultiFake { pub fn nope() {} }""""#)
+    assert out.contains("r##\"pub impl RawFake { pub fn nope() {} }\"##")
+    assert out.contains("priv impl std.Show for PrivateType {\n    fn show(")
+    assert out.contains("priv impl PrivateTrait for PublicType {\n    fn ping(")
+    assert out.contains("priv impl std.Show for Wrap<PrivateType> {")
+    assert out.contains("priv impl<T: PrivateTrait> std.Show for Wrap<T> {")
+    assert out.contains("priv impl std.Show for ExternalUnknown {")
+    assert out.contains("\nimpl std.Eq for PublicType {\n    fn eq(")
+
+    let (out2, count2) = strip_legacy_impl_visibility(out)
+    assert count2 == 0
+    assert out2 == out
+}
+
+test "codemod_per_namespace_visibility_and_strict_std_allowlist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tf-cm-ns")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let a_p = std.path.join(root, "alpha.blood")
+        let b_p = std.path.join(root, "beta.blood")
+        let c_p = std.path.join(root, "alpha_impl.blood")
+
+        // Namespace alpha declares `pub struct AlphaRecord`.
+        transfusion.util.write_text_file(a_p, "namespace alpha\npub struct AlphaRecord { pub n: u64 }\n")?
+        // Namespace beta references another namespace's bare name (`AlphaRecord`)
+        // and uses a non-allowlisted `std.internal.Secret` trait -> BOTH MUST keep `priv impl`!
+        let beta_src = "namespace beta\npriv struct Local { n: u64 }\npub struct PubLocal { pub n: u64 }\npriv impl std.Show for AlphaRecord {\n    fn show(x: AlphaRecord, mut s: str) { s.push(\"x\") }\n}\npriv impl std.internal.Secret for PubLocal {\n    fn ping(x: PubLocal) -> bool { true }\n}\n"
+        transfusion.util.write_text_file(b_p, beta_src)?
+        // Same namespace `alpha` using allowlisted `std.Show` for `AlphaRecord` -> strips `priv`.
+        let alpha_impl_src = "namespace alpha\npriv impl std.Show for AlphaRecord {\n    priv fn show(x: AlphaRecord, mut s: str) { std.text.push_u64(mut s, x.n) }\n}\n"
+        transfusion.util.write_text_file(c_p, alpha_impl_src)?
+
+        let edits_res = apply_legacy_impl_visibility_roots(root, [root.clone()])
+        assert (edits_res) is Result.Ok(_)
+        if (edits_res) is Result.Ok(edits) {
+            assert edits.len() == 1
+            assert edits[0].path == c_p
+        }
+        assert std.sys.Fs.read_text(b_p)? == beta_src
+        let c_after = std.sys.Fs.read_text(c_p)?
+        assert c_after.contains("\nimpl std.Show for AlphaRecord {\n    fn show(")
+
+        // P1-7: Nested child source root NEVER inherits public visibility from an outer root,
+        // even when both files share the same namespace name!
+        let nested_outer = std.path.join(root, "outer_pkg")
+        let nested_child = std.path.join(nested_outer, "child_pkg")
+        std.sys.Fs.make_dir_all(nested_child)?
+        let outer_f = std.path.join(nested_outer, "types.blood")
+        let child_f = std.path.join(nested_child, "impls.blood")
+        transfusion.util.write_text_file(outer_f, "namespace shared\npub struct OuterOnly { pub n: u64 }\n")?
+        let child_src = "namespace shared\npriv impl std.Show for OuterOnly {\n    fn show(x: OuterOnly, mut s: str) { s.push(\"o\") }\n}\n"
+        transfusion.util.write_text_file(child_f, child_src)?
+        // Pass outer root FIRST to prove longest-prefix ownership wins regardless of caller order!
+        let n_edits = apply_legacy_impl_visibility_roots(root, [nested_outer, nested_child])
+        assert (n_edits) is Result.Ok(_)
+        if (n_edits) is Result.Ok(es) {
+            assert es.len() == 0
+        }
+        assert std.sys.Fs.read_text(child_f)? == child_src
+    }
+}
+
+
+test "codemod_v13_legacy_namespace_semicolon_0019_to_0030" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (out1, c1) = strip_legacy_namespace_semicolon("// lead comment\nnamespace bwc.core;\npub fn main() -> u8 { 0 }\n")
+        assert c1 == 1
+        assert out1 == "// lead comment\nnamespace bwc.core\npub fn main() -> u8 { 0 }\n"
+        let (out2, c2) = strip_legacy_namespace_semicolon(out1)
+        assert c2 == 0
+        assert out2 == out1
+
+        // P1-8: Single-line `namespace foo; pub fn main() -> u8 { 0 }` splits with newline instead of gluing tokens!
+        let (sl_out, sl_c) = strip_legacy_namespace_semicolon("namespace foo; pub fn main() -> u8 { 0 }\n")
+        assert sl_c == 1
+        assert sl_out == "namespace foo\npub fn main() -> u8 { 0 }\n"
+        let (cm_out, cm_c) = strip_legacy_namespace_semicolon("namespace foo; // comment\npub fn main() -> u8 { 0 }\n")
+        assert cm_c == 1
+        assert cm_out == "namespace foo // comment\npub fn main() -> u8 { 0 }\n"
+
+        let td = std.r#test.TempDir.with_prefix("tf-cm-v13")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        let mp = std.path.join(root, "package.blood")
+        let sp = std.path.join(root, "main.blood")
+        let orig_m = "Package { name: \"bwc\", toolchain: \"0.0.19\", src: \".\", entry: \"bwc.main\" }\n"
+        let orig_s = "namespace bwc;\npub fn main() -> u8 { 0 }\n"
+        transfusion.util.write_text_file(mp, orig_m)?
+        transfusion.util.write_text_file(sp, orig_s)?
+
+        // Dry run must plan BOTH package.blood AND main.blood legacy namespace edit.
+        let dry = run_codemod(root, "0.0.19", "0.0.30", .None, false)?
+        assert dry.ok
+        assert dry.status == "planned"
+        assert dry.edits.len() == 2
+        assert std.sys.Fs.read_text(sp)? == orig_s
+
+        // Apply with failing check must roll back BOTH package.blood and main.blood.
+        let fail_r = run_codemod(root, "0.0.19", "0.0.30", .Some("false"), true)?
+        assert !fail_r.ok
+        assert fail_r.rolled_back
+        assert std.sys.Fs.read_text(mp)? == orig_m
+        assert std.sys.Fs.read_text(sp)? == orig_s
+
+        // Apply with passing check strips `;` and bumps toolchain.
+        let ok_r = run_codemod(root, "0.0.19", "0.0.30", .Some("true"), true)?
+        assert ok_r.ok
+        assert ok_r.edits.len() == 2
+        assert std.sys.Fs.read_text(mp)?.contains("toolchain: \"0.0.30\"")
+        assert std.sys.Fs.read_text(sp)? == "namespace bwc\npub fn main() -> u8 { 0 }\n"
+    }
+}

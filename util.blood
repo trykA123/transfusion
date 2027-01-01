@@ -1,0 +1,599 @@
+namespace transfusion.util
+
+/// Maximum bytes retained from a subprocess stdout or stderr stream (8 MiB).
+pub const MAX_CAPTURE_BYTES: u64 = 8_388_608
+
+/// Chunk size read per non-blocking poll step (16 KiB).
+const READ_CHUNK_BYTES: u64 = 16_384
+
+/// Maximum single poll slice while waiting on a running child (20 ms).
+const POLL_SLICE_NS: u64 = 20_000_000
+
+/// Structured string-message error for Blood `fails { ... }` clauses.
+pub struct MsgError {
+    pub msg: str,
+}
+
+/// Maximum post-exit drain duration waiting for remaining stdout/stderr bytes (500 ms).
+const POST_EXIT_DRAIN_NS: u64 = 500_000_000
+
+/// Slice size for post-exit pipe draining when waiting on remaining bytes (20 ms).
+const POST_EXIT_SLICE_NS: u64 = 20_000_000
+
+/// Output captured from a bounded subprocess invocation.
+pub struct RunOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub duration_us: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// Compiler isolation and toolchain pairing configuration for `blood` subprocesses.
+pub struct BloodEnvConfig {
+    pub offline: bool = true,
+    pub allow_local_git: bool = false,
+    pub std_store: Option<str> = .None,
+    pub unset_std_store: bool = false,
+    pub bloodx_mode: Option<str> = .None,
+    pub bloodx_fork_std_store: Option<str> = .None,
+    pub scrub_bloodx: bool = true,
+    pub blood_db: Option<str> = .None,
+    pub unset_blood_db: bool = false,
+    pub blood_pkg_cache: Option<str> = .None,
+    pub unset_pkg_cache: bool = false,
+}
+
+/// Collects all inherited environment variable keys matching `prefix`.
+priv fn collect_env_keys_with_prefix(prefix: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = []
+    for pair in vars {
+        if pair.0.starts_with(prefix) {
+            out.push(pair.0.clone())
+        }
+    }
+    out
+}
+
+/// Collects all inherited environment variable keys starting with `BLOODX_`.
+pub fn collect_bloodx_env_keys() -> Vec<str> needs { std.sys.Env } {
+    collect_env_keys_with_prefix("BLOODX_")
+}
+
+/// Returns the inherited Git environment variables that must be scrubbed before probing Git repos,
+/// including `GIT_CONFIG_COUNT` and all `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` entries.
+pub fn git_scrub_unsets() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ]
+    let ks = collect_env_keys_with_prefix("GIT_CONFIG_KEY_")
+    for k in ks { out.push(k.clone()) }
+    let vs = collect_env_keys_with_prefix("GIT_CONFIG_VALUE_")
+    for v in vs { out.push(v.clone()) }
+    out
+}
+
+/// Runs `git` with inherited `GIT_*` override variables scrubbed and `GIT_CONFIG_NOSYSTEM=1`.
+pub fn run_git_scrubbed(
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    capture_limit: u64,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let unsets = git_scrub_unsets()
+    let overrides: Vec<(str, str)> = [("GIT_CONFIG_NOSYSTEM", "1")]
+    run_command_timeout_env_unsets("git", args, cwd, timeout_ns, overrides.view_of(), unsets.view_of(), capture_limit)?
+}
+
+/// Checks if a key is already overridden in `envs`.
+priv fn has_env_override(envs: [(str, str)], key: str) -> bool {
+    for pair in envs {
+        if pair.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if a key is listed in `unsets`.
+priv fn has_env_unset(unsets: [str], key: str) -> bool {
+    for k in unsets {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a replacement `envp` vector from current process env plus overrides and unsets.
+pub fn build_envp_with_unsets(overrides: [(str, str)], unsets: [str]) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = []
+    for pair in vars {
+        if !has_env_override(overrides, pair.0) && !has_env_unset(unsets, pair.0) {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    for pair in overrides {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+/// Builds a replacement `envp` vector from current process env plus overrides.
+pub fn build_envp(overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    build_envp_with_unsets(overrides, [])
+}
+
+/// Builds compiler-isolation envp for candidate `blood` binaries, optionally enforcing `BLOOD_OFFLINE=1`.
+pub fn blood_isolation_overrides_mode(offline: bool) -> Vec<(str, str)> {
+    if offline {
+        [
+            ("BLOOD_TOOLCHAIN", "local"),
+            ("BLOOD_TOOLCHAIN_AUTO", "0"),
+            ("BLOOD_OFFLINE", "1"),
+        ]
+    } else {
+        [
+            ("BLOOD_TOOLCHAIN", "local"),
+            ("BLOOD_TOOLCHAIN_AUTO", "0"),
+        ]
+    }
+}
+
+/// Builds the mandatory compiler-isolation envp for candidate `blood` binaries.
+pub fn blood_isolation_overrides() -> Vec<(str, str)> {
+    blood_isolation_overrides_mode(true)
+}
+
+/// Returns true if `envp` contains all three Blood isolation entries.
+priv fn env_has_isolation_entry(envp: [str]) -> bool {
+    let has_tc = false
+    let has_auto = false
+    let has_off = false
+    for entry in envp {
+        if entry == "BLOOD_TOOLCHAIN=local" {
+            has_tc = true
+        } else if entry == "BLOOD_TOOLCHAIN_AUTO=0" {
+            has_auto = true
+        } else if entry == "BLOOD_OFFLINE=1" {
+            has_off = true
+        }
+    }
+    has_tc && has_auto && has_off
+}
+
+/// Converts a `std.sys.Exit` value to `Option<i32>` matching Rust `ExitStatus::code()`.
+priv fn exit_to_code(ex: std.sys.Exit) -> Option<i32> {
+    match ex {
+        .Code { code } => .Some(code.to_i32())
+        .Signal { number: _ } => .None
+        .Unknown => .None
+    }
+}
+
+/// Appends `chunk` into `dest` up to `limit`, marking `truncated` on overflow.
+priv fn append_bounded(mut dest: std.bytes.Bytes, chunk: [u8], limit: u64, mut truncated: bool) {
+    if chunk.len() == 0 {
+        return
+    }
+    if dest.len() >= limit {
+        truncated = true
+        return
+    }
+    let avail = limit - dest.len()
+    if chunk.len() <= avail {
+        dest.push_bytes(chunk)
+    } else {
+        dest.push_bytes(chunk[0..avail])
+        truncated = true
+    }
+}
+
+/// Runs a subprocess with default inherited environment, own process group, and timeout.
+priv fn run_command_timeout(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_command_timeout_env(program, args, cwd, timeout_ns, [], MAX_CAPTURE_BYTES)?
+}
+
+/// Runs a candidate `blood` subprocess with compiler-isolation env overrides.
+pub fn run_blood_timeout(
+    blood: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_blood_timeout_mode(blood, args, cwd, timeout_ns, true)?
+}
+
+/// Runs a candidate `blood` subprocess with compiler isolation and optional `BLOOD_OFFLINE=1`.
+pub fn run_blood_timeout_mode(
+    blood: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    offline: bool,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_blood_timeout_cfg(blood, args, cwd, timeout_ns, BloodEnvConfig { offline })?
+}
+
+/// Runs a candidate `blood` subprocess with full isolation, local-git, and std-store pairing config.
+pub fn run_blood_timeout_cfg(
+    blood: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    cfg: BloodEnvConfig,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let ov = blood_isolation_overrides_mode(cfg.offline)
+    let unsets: Vec<str> = []
+    if cfg.allow_local_git {
+        ov.push(("BLOOD_PKG_ALLOW_LOCAL", "1"))
+    } else {
+        unsets.push("BLOOD_PKG_ALLOW_LOCAL")
+        unsets.push("BLOOD_PKG_OFFICIAL_REPO")
+    }
+    if (cfg.std_store) is .Some(st) {
+        ov.push(("BLOOD_STD_STORE", st.clone()))
+    } else if cfg.unset_std_store {
+        unsets.push("BLOOD_STD_STORE")
+    }
+    if cfg.scrub_bloodx {
+        let bx_keys = collect_bloodx_env_keys()
+        for k in bx_keys {
+            unsets.push(k.clone())
+        }
+    }
+    if (cfg.bloodx_mode) is .Some(bm) {
+        ov.push(("BLOODX_MODE", bm.clone()))
+    }
+    if (cfg.bloodx_fork_std_store) is .Some(bfs) {
+        ov.push(("BLOODX_FORK_STD_STORE", bfs.clone()))
+    }
+    if (cfg.blood_db) is .Some(db) {
+        ov.push(("BLOOD_DB", db.clone()))
+    } else if cfg.unset_blood_db {
+        unsets.push("BLOOD_DB")
+    }
+    if (cfg.blood_pkg_cache) is .Some(pc) {
+        ov.push(("BLOOD_PKG_CACHE", pc.clone()))
+    } else if cfg.unset_pkg_cache {
+        unsets.push("BLOOD_PKG_CACHE")
+    }
+    run_command_timeout_env_unsets(blood, args, cwd, timeout_ns, ov.view_of(), unsets.view_of(), MAX_CAPTURE_BYTES)?
+}
+
+/// Runs a subprocess with explicit env overrides, `own_group: true`, and bounded capture.
+pub fn run_command_timeout_env(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    envs: [(str, str)],
+    capture_limit: u64,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_command_timeout_env_unsets(program, args, cwd, timeout_ns, envs, [], capture_limit)?
+}
+
+/// Runs a subprocess with explicit env overrides and unsets, `own_group: true`, and bounded capture.
+pub fn run_command_timeout_env_unsets(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    envs: [(str, str)],
+    unsets: [str],
+    capture_limit: u64,
+) -> RunOutput needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if unsets.len() > 0 {
+        cmd.env = .Some(build_envp_with_unsets(envs, unsets))
+    } else if envs.len() > 0 {
+        cmd.env = .Some(build_envp(envs))
+    }
+    let eff_timeout = if timeout_ns == 0 { 1_000_000_000 } else { timeout_ns }
+    std.sys.timeout(mut cmd, eff_timeout)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let start_ns = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, opts)?
+
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let out_eof = false
+    let err_eof = false
+    let out_trunc = false
+    let err_trunc = false
+    let timed_out = false
+    let exit_code: Option<i32> = .None
+    let exited = false
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let elapsed = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+        if elapsed >= eff_timeout {
+            timed_out = true
+            break
+        }
+        let rem = eff_timeout - elapsed
+        let slice = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+
+        let got_data = false
+        if !out_eof {
+            chunk.clear()
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, if err_eof { slice } else { 0 })
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 {
+                        out_eof = true
+                    } else {
+                        append_bounded(mut out_buf, chunk.view_of(), capture_limit, mut out_trunc)
+                        got_data = true
+                    }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut => {}
+                        .WouldBlock => {}
+                        _ => {
+                            out_trunc = true
+                            out_eof = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if !err_eof {
+            chunk.clear()
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0)
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 {
+                        err_eof = true
+                    } else {
+                        append_bounded(mut err_buf, chunk.view_of(), capture_limit, mut err_trunc)
+                        got_data = true
+                    }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut => {}
+                        .WouldBlock => {}
+                        _ => {
+                            err_trunc = true
+                            err_eof = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if out_eof && err_eof {
+            let now2 = std.sys.Clock.now()
+            let el2 = if now2 >= start_ns { now2 - start_ns } else { 0 }
+            let rem2 = if el2 >= eff_timeout { 0 } else { eff_timeout - el2 }
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut child, rem2)
+            match w {
+                Result.Ok(.Some(ex)) => {
+                    exit_code = exit_to_code(ex)
+                    exited = true
+                    break
+                }
+                Result.Ok(.None) => {
+                    timed_out = true
+                    break
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut => {
+                            timed_out = true
+                        }
+                        _ => {
+                            if !out_eof { out_trunc = true }
+                            if !err_eof { err_trunc = true }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+
+        // Poll child exit every iteration so continuous output cannot starve timeout/exit checks.
+        let now3 = std.sys.Clock.now()
+        let el3 = if now3 >= start_ns { now3 - start_ns } else { 0 }
+        if el3 >= eff_timeout {
+            timed_out = true
+            break
+        }
+        let rem3 = eff_timeout - el3
+        let wait_ns = if got_data { 0 } else if rem3 < POLL_SLICE_NS { rem3 } else { POLL_SLICE_NS }
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut child, wait_ns)
+        match w {
+            Result.Ok(.Some(ex)) => {
+                exit_code = exit_to_code(ex)
+                exited = true
+                let now_d = std.sys.Clock.now()
+                let el_d = if now_d >= start_ns { now_d - start_ns } else { 0 }
+                let rem_d = if el_d >= eff_timeout { 0 } else { eff_timeout - el_d }
+                let drain_cap = if rem_d < POST_EXIT_DRAIN_NS { rem_d } else { POST_EXIT_DRAIN_NS }
+                drain_after_exit(
+                    mut child,
+                    mut out_buf,
+                    mut err_buf,
+                    mut chunk,
+                    capture_limit,
+                    drain_cap,
+                    mut out_eof,
+                    mut err_eof,
+                    mut out_trunc,
+                    mut err_trunc,
+                )
+                break
+            }
+            Result.Ok(.None) => {}
+            Result.Err(e) => {
+                match e.kind {
+                    .TimedOut => {
+                        timed_out = true
+                    }
+                    _ => {
+                        if !out_eof { out_trunc = true }
+                        if !err_eof { err_trunc = true }
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    if exited && !timed_out {
+        // Reap/close cleanly; if group descendants remain, abort signals -pgid.
+        std.sys.IoChild.abort(move child)
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+
+    let end_ns = std.sys.Clock.now()
+    let duration_us = if end_ns >= start_ns { (end_ns - start_ns) / 1000 } else { 0 }
+    RunOutput {
+        exit_code,
+        stdout: std.bytes.Bytes.into_str_lossy(move out_buf),
+        stderr: std.bytes.Bytes.into_str_lossy(move err_buf),
+        timed_out,
+        duration_us,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+    }
+}
+
+/// Drains remaining bytes after child exit up to a 500 ms deadline; never treats
+/// post-exit timeouts or non-EOF read errors as clean EOF.
+priv fn drain_after_exit(
+    mut child: std.sys.IoChild,
+    mut out_buf: std.bytes.Bytes,
+    mut err_buf: std.bytes.Bytes,
+    mut chunk: std.bytes.Bytes,
+    capture_limit: u64,
+    max_drain_ns: u64,
+    mut out_eof: bool,
+    mut err_eof: bool,
+    mut out_trunc: bool,
+    mut err_trunc: bool,
+) needs { std.sys.Clock } {
+    let drain_start = std.sys.Clock.now()
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= drain_start { now - drain_start } else { 0 }
+        if elapsed >= max_drain_ns {
+            if !out_eof { out_trunc = true }
+            if !err_eof { err_trunc = true }
+            break
+        }
+        let rem = max_drain_ns - elapsed
+        let slice = if rem < POST_EXIT_SLICE_NS { rem } else { POST_EXIT_SLICE_NS }
+        let out_progressed = false
+        if !out_eof {
+            chunk.clear()
+            let wait_o = if err_eof { slice } else { 0 }
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_o)
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 {
+                        out_eof = true
+                    } else {
+                        append_bounded(mut out_buf, chunk.view_of(), capture_limit, mut out_trunc)
+                        out_progressed = true
+                    }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut => {}
+                        .WouldBlock => {}
+                        _ => {
+                            out_trunc = true
+                            out_eof = true
+                        }
+                    }
+                }
+            }
+        }
+        if !err_eof {
+            chunk.clear()
+            let wait_e = if out_progressed { 0 } else { slice }
+            let rd: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_e)
+            match rd {
+                Result.Ok(n) => {
+                    if n == 0 {
+                        err_eof = true
+                    } else {
+                        append_bounded(mut err_buf, chunk.view_of(), capture_limit, mut err_trunc)
+                    }
+                }
+                Result.Err(e) => {
+                    match e.kind {
+                        .TimedOut => {}
+                        .WouldBlock => {}
+                        _ => {
+                            err_trunc = true
+                            err_eof = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts seconds to nanoseconds, clamping on overflow.
+pub fn secs_to_ns(secs: u64) -> u64 {
+    let max_secs: u64 = 18_446_744_073
+    if secs > max_secs {
+        std.u64.MAX
+    } else {
+        secs * 1_000_000_000
+    }
+}
+
+/// Creates a private temp directory under the OS temp dir with the given prefix.
+pub fn make_temp_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+/// Formats an IoError concisely for diagnostics.
+pub fn fmt_io_err(e: std.sys.IoError) -> str {
+    let msg = std.sys.IoKind.message(e.kind)
+    if e.path.len() > 0 {
+        "${msg} (${e.path})"
+    } else {
+        msg
+    }
+}

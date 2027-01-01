@@ -1,0 +1,567 @@
+namespace transfusion.fleet_diag
+
+
+pub struct Diagnostic {
+    pub repo: str,
+    pub code: str,
+    pub file: Option<str>,
+    pub line: Option<u64>,
+    pub message: str,
+    pub raw: str,
+}
+
+pub struct DiagnosticCluster {
+    pub key: str,
+    pub code: str,
+    pub count: u64,
+    pub repos: Vec<str>,
+    pub samples: Vec<Diagnostic>,
+}
+
+pub struct FixOrderEntry {
+    pub repo: str,
+    pub path: str,
+    pub error_count: u64,
+    pub downstream_dependents: u64,
+    pub depends_on: Vec<str>,
+}
+
+/// Minimal graph input passed from `fleet_scan` to avoid circular struct dependency.
+pub struct RepoEdgeInput {
+    pub repo: str,
+    pub path: str,
+    pub error_count: u64,
+    pub deps: Vec<str>,
+    pub path_deps: Vec<str>,
+    pub git_deps: Vec<str>,
+}
+
+priv fn find_e_code(s: str) -> Option<str> {
+    let n = s.len()
+    if n < 5 { return .None }
+    let limit = n - 4
+    for i in 0u64..limit {
+        if s.byte(i) == 69
+            && transfusion.util.is_ascii_digit(s.byte(i + 1))
+            && transfusion.util.is_ascii_digit(s.byte(i + 2))
+            && transfusion.util.is_ascii_digit(s.byte(i + 3))
+            && transfusion.util.is_ascii_digit(s.byte(i + 4))
+        {
+            let before_ok = i == 0 || (!transfusion.util.is_ascii_alpha(s.byte(i - 1)) && !transfusion.util.is_ascii_digit(s.byte(i - 1)))
+            if before_ok {
+                let end = i + 5
+                while end < n && transfusion.util.is_ascii_digit(s.byte(end)) { end += 1 }
+                let code: view str = s[i..end]
+                return .Some(code.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let sl = sep.len()
+    if sl == 0 || s.len() < sl { return .None }
+    let i = s.len() - sl
+    loop {
+        if transfusion.util.starts_with_at(s, i, sep) {
+            let a: view str = s[0..i]
+            let b: view str = s[i + sl..s.len()]
+            return .Some((a.to_owned(), b.to_owned()))
+        }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0u64..s.len() {
+        if !transfusion.util.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn trim_trailing_loc_punct(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if transfusion.util.is_ascii_ws(b) || b == 41 || b == 44 || b == 46 || b == 58 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+/// Parses `<path>:<line>` or `<path>:<line>:<col>` from the right so paths containing spaces are preserved.
+priv fn parse_loc_from_right(candidate: str) -> (Option<str>, Option<u64>) {
+    let s = trim_trailing_loc_punct(candidate)
+    let .Some((lhs, rhs)) = rsplit_once_str(s, ":") else { return (.None, .None) }
+    let .Some(n1) = parse_u64_strict(rhs) else { return (.None, .None) }
+    // Check for `<path>:<line>:<col>` first.
+    if (rsplit_once_str(lhs, ":")) is .Some((lhs2, rhs2)) {
+        if (parse_u64_strict(rhs2)) is .Some(line_num) {
+            let p2 = lhs2.trim()
+            if !p2.is_empty() && (p2.contains(".blood") || p2.contains("/")) {
+                return (.Some(p2), .Some(line_num))
+            }
+        }
+    }
+    let p1 = lhs.trim()
+    if !p1.is_empty() && (p1.contains(".blood") || p1.contains("/")) {
+        return (.Some(p1), .Some(n1))
+    }
+    (.None, .None)
+}
+
+priv fn extract_file_line(text: str) -> (Option<str>, Option<u64>) {
+    for line in text.lines() {
+        let t: view str = line.trim_view()
+        let trimmed = t.to_owned()
+        let candidate = if trimmed.starts_with("--> ") {
+            let v: view str = trimmed[4..trimmed.len()]
+            v.to_owned()
+        } else if (rsplit_once_str(trimmed, " at ")) is .Some((_, tail)) {
+            tail
+        } else {
+            trimmed
+        }
+        let (f_direct, l_direct) = parse_loc_from_right(candidate)
+        if (f_direct) is .Some(_) {
+            return (f_direct, l_direct)
+        }
+        // Handle `<path with spaces>:<line>:<col>: message` by slicing before `: ` from the right.
+        if (transfusion.util.find_opt(candidate, ": ")) is .Some(sep) {
+            let pre_v: view str = candidate[0..sep]
+            let (f_pre, l_pre) = parse_loc_from_right(pre_v.to_owned())
+            if (f_pre) is .Some(_) {
+                return (f_pre, l_pre)
+            }
+        }
+    }
+    (.None, .None)
+}
+
+/// Extracts `(phase, code, rest)` from `[<phase>] rejected <code>: <rest>`.
+priv fn parse_phase_rejected(line: str) -> Option<(str, str, str)> {
+    if !line.starts_with("[") { return .None }
+    let .Some(close) = transfusion.util.find_opt(line, "] rejected ") else { return .None }
+    if close <= 1 { return .None }
+    let phase_v: view str = line[1..close]
+    let phase = phase_v.to_owned()
+    for i in 0u64..phase.len() {
+        if !transfusion.util.is_ident_byte(phase.byte(i)) { return .None }
+    }
+    let after_idx = close + 11
+    if after_idx >= line.len() { return .None }
+    let rest_v: view str = line[after_idx..line.len()]
+    let rest = rest_v.to_owned()
+    let .Some(col) = transfusion.util.find_opt(rest, ":") else { return .None }
+    let k_v: view str = rest[0..col]
+    let m_v: view str = rest[col + 1..rest.len()]
+    let code = k_v.trim_view().to_owned()
+    if code.is_empty() { return .None }
+    .Some((phase, code, m_v.trim_view().to_owned()))
+}
+
+/// Parses a single diagnostic string into structured code/file/line/message fields.
+pub fn parse_single_diagnostic(repo: str, raw: str) -> Diagnostic {
+    let lines = raw.lines()
+    let first_line = if lines.len() > 0 { lines[0].trim() } else { raw.trim() }
+    let code = "unknown"
+    let message = first_line.clone()
+
+    if (parse_phase_rejected(first_line)) is .Some((phase, pcode, prest)) {
+        code = pcode
+        if phase == "check" {
+            message = prest
+        } else {
+            message = first_line.clone()
+        }
+    } else if (transfusion.util.find_opt(first_line, "error[")) is .Some(idx) {
+        let after_v: view str = first_line[idx + 6..first_line.len()]
+        let after = after_v.to_owned()
+        if (transfusion.util.find_opt(after, "]")) is .Some(close) {
+            let c_v: view str = after[0..close]
+            code = c_v.to_owned()
+            let r_v: view str = after[close + 1..after.len()]
+            let r_s = r_v.to_owned()
+            let p: u64 = 0
+            while p < r_s.len() && r_s.byte(p) == 58 { p += 1 }
+            let m_v: view str = r_s[p..r_s.len()]
+            let m_t = m_v.trim_view().to_owned()
+            if !m_t.is_empty() { message = m_t }
+        }
+    } else if (find_e_code(first_line)) is .Some(ec) {
+        code = ec
+    } else if first_line.starts_with("error:") {
+        let r_v: view str = first_line[6..first_line.len()]
+        code = "error"
+        message = r_v.trim_view().to_owned()
+    }
+
+    let (file, line) = extract_file_line(raw)
+    Diagnostic { repo: repo.clone(), code, file, line, message, raw: raw.trim() }
+}
+
+priv fn parse_json_diag_node(repo: str, item: std.json.DocNode) -> Option<Diagnostic> {
+    if (item.as_str()) is .Some(s) {
+        return .Some(parse_single_diagnostic(repo, s))
+    }
+    if !item.is_object() { return .None }
+    let message = if (item.get("message")) is .Some(n) { n.as_str() ?? "diagnostic" } else { "diagnostic" }
+    let code = if (item.get("code")) is .Some(n) { n.as_str() ?? "unknown" } else { "unknown" }
+    let span_opt = item.get("span")
+    let file: Option<str> = if (item.get("file")) is .Some(n) {
+        n.as_str()
+    } else if (span_opt) is .Some(sp) {
+        if (sp.get("file")) is .Some(sf) { sf.as_str() } else { .None }
+    } else {
+        .None
+    }
+    let line: Option<u64> = if (item.get("line")) is .Some(n) {
+        n.as_u64()
+    } else if (span_opt) is .Some(sp) {
+        if (sp.get("line")) is .Some(sl) { sl.as_u64() } else { .None }
+    } else {
+        .None
+    }
+    let raw_bytes = item.raw_bytes()
+    let raw = std.text.from_utf8_lossy(raw_bytes)
+    if code == "unknown" || code.is_empty() {
+        let inferred = parse_single_diagnostic(repo, message)
+        if inferred.code != "unknown" {
+            code = inferred.code
+        }
+    }
+    if (file) is .None && (line) is .None {
+        let (ef, el) = extract_file_line(message)
+        file = ef
+        line = el
+    }
+    .Some(Diagnostic { repo: repo.clone(), code, file, line, message, raw })
+}
+
+priv fn is_diag_header(line: str) -> bool {
+    let t: view str = line.trim_view()
+    let ts = t.to_owned()
+    parse_phase_rejected(ts) is .Some(_)
+        || ts.starts_with("error[")
+        || ts.starts_with("error:")
+        || find_e_code(ts) is .Some(_)
+}
+
+priv fn is_diag_cont(line: str) -> bool {
+    let t: view str = line.trim_view()
+    if t.starts_with("-->") || t.starts_with("|") || t.starts_with("hint:") || t.starts_with("at ") || line.starts_with(" ") {
+        return true
+    }
+    if t.len() > 0 && transfusion.util.is_ascii_digit(t.byte(0)) && t.to_owned().contains("|") {
+        return true
+    }
+    false
+}
+
+/// Parses JSON records and plain-text multiline diagnostics from a single stream without
+/// allowing continuation lines from another stream to attach across stream boundaries.
+priv fn parse_check_stream(repo: str, stream: str, mut diags: Vec<Diagnostic>) {
+    let text_blocks: Vec<str> = []
+    let cur = ""
+    let in_block = false
+
+    for line in stream.lines() {
+        let trimmed: view str = line.trim_view()
+        if trimmed.starts_with("{") {
+            let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(trimmed.to_owned())
+            if (doc_res) is Result.Ok(doc) {
+                if in_block { text_blocks.push(cur); cur = ""; in_block = false }
+                let root = doc.root()
+                if (root.get("diagnostics")) is .Some(arr) {
+                    if arr.is_array() {
+                        let it = arr.elems()
+                        while (it.next(arr)) is .Some(item) {
+                            if (parse_json_diag_node(repo, item)) is .Some(d) {
+                                diags.push(d)
+                            }
+                        }
+                    }
+                }
+                if (root.get("error")) is .Some(err_n) {
+                    if (err_n.as_str()) is .Some(err) {
+                        let msg = if (root.get("message")) is .Some(mn) { mn.as_str() ?? err } else { err }
+                        diags.push(Diagnostic {
+                            repo: repo.clone(),
+                            code: err.clone(),
+                            file: .None,
+                            line: .None,
+                            message: msg.clone(),
+                            raw: "${err}: ${msg}",
+                        })
+                    }
+                }
+                continue
+            }
+        }
+        if is_diag_header(line) {
+            if in_block { text_blocks.push(cur) }
+            cur = line.trim_end()
+            in_block = true
+        } else if in_block && is_diag_cont(line) {
+            cur.push("\n")
+            cur.push(line.trim_end())
+        } else if in_block {
+            text_blocks.push(cur)
+            cur = ""
+            in_block = false
+        }
+    }
+    if in_block { text_blocks.push(cur) }
+    for block in text_blocks {
+        diags.push(parse_single_diagnostic(repo, block))
+    }
+}
+
+/// Parses ALL Blood JSON records and plain-text multiline diagnostics across stdout and stderr independently.
+pub fn parse_check_output(repo: str, stdout: str, stderr: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    parse_check_stream(repo, stdout, mut diags)
+    parse_check_stream(repo, stderr, mut diags)
+    diags
+}
+
+priv fn normalize_cluster_message(msg: str) -> str {
+    let at_end = if (transfusion.util.find_opt(msg, " at ")) is .Some(p) { p } else { msg.len() }
+    let s1_v: view str = msg[0..at_end]
+    let s1 = s1_v.to_owned()
+    let par_end = if (transfusion.util.find_opt(s1, " (")) is .Some(p) { p } else { s1.len() }
+    let out = std.bytes.Bytes.with_capacity(par_end)
+    let prev_digit = false
+    for i in 0u64..par_end {
+        let b = s1.byte(i)
+        if transfusion.util.is_ascii_digit(b) {
+            if !prev_digit { out.push_byte(35); prev_digit = true }
+        } else {
+            out.push_byte(b)
+            prev_digit = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+/// Groups diagnostics by normalized `(code, message)` root cause, sorted desc by count.
+pub fn cluster_diagnostics(all_diags: [Diagnostic]) -> Vec<DiagnosticCluster> {
+    let key_order: Vec<str> = []
+    let codes: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    let repo_sets: Map<str, Set<str>> = Map.new()
+    let samples: Map<str, Vec<Diagnostic>> = Map.new()
+
+    for diag in all_diags {
+        let key = "${diag.code}: ${normalize_cluster_message(diag.message)}"
+        let idx = codes.ensure(key.clone(), diag.code.clone())
+        if idx == key_order.len() {
+            key_order.push(key.clone())
+        }
+        let ci = counts.ensure(key.clone(), 0)
+        counts.with_value_mut(ci, { c => c += 1 })
+        let ri = repo_sets.ensure(key.clone(), Set.new())
+        repo_sets.with_value_mut(ri, { rs => let _ = rs.insert(diag.repo.clone()) })
+        let si = samples.ensure(key.clone(), [])
+        samples.with_value_mut(si, { sv =>
+            if sv.len() < 3 { sv.push(diag.clone()) }
+        })
+    }
+
+    let clusters: Vec<DiagnosticCluster> = []
+    for key in key_order {
+        let code = codes.get_cloned(key) ?? "unknown"
+        let count = counts.get_cloned(key) ?? 0
+        let repos: Vec<str> = []
+        if (repo_sets.get_view(key)) is .Some(rs) {
+            for r in rs.items_view() { repos.push(r.clone()) }
+        }
+        repos.sort()
+        let sm = samples.get_cloned(key) ?? []
+        clusters.push(DiagnosticCluster { key: key.clone(), code, count, repos, samples: sm })
+    }
+    clusters.sort_by_key({ c =>
+        let inv = std.u64.MAX - c.count
+        let pad = ""
+        std.text.push_u64_pad_start(mut pad, inv, 20, std.text.Char('0'))
+        "${pad}\0${c.key}"
+    })
+    clusters
+}
+
+/// Extracts the repository basename from a git URL (strips trailing `/`, `.git`, and scheme/path).
+pub fn git_url_basename(url: str) -> str {
+    let s = url.trim()
+    while s.ends_with("/") && s.len() > 1 {
+        let v: view str = s[0..s.len() - 1]
+        s = v.to_owned()
+    }
+    let sep_pos: Option<u64> = .None
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 47 || b == 58 {
+            sep_pos = .Some(i)
+        }
+    }
+    let base = if (sep_pos) is .Some(p) {
+        let v: view str = s[p + 1..s.len()]
+        v.to_owned()
+    } else {
+        s
+    }
+    if base.ends_with(".git") && base.len() > 4 {
+        let v: view str = base[0..base.len() - 4]
+        v.to_owned()
+    } else {
+        base
+    }
+}
+
+priv fn push_keys_for_name(name: str, name_to_keys: Map<str, Vec<str>>, mut out: Vec<str>) {
+    if (name_to_keys.get_view(name)) is .Some(ks) {
+        for k in ks { out.push(k.clone()) }
+        return
+    }
+    let lower = std.text.ascii_lower_str(name)
+    for k in name_to_keys.keys_view() {
+        if std.text.ascii_lower_str(k) == lower {
+            if (name_to_keys.get_view(k)) is .Some(ks) {
+                for target in ks { out.push(target.clone()) }
+            }
+        }
+    }
+}
+
+priv fn match_git_targets(url: str, name_to_keys: Map<str, Vec<str>>, aliases: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    let base = git_url_basename(url)
+    if !base.is_empty() {
+        push_keys_for_name(base, name_to_keys, mut out)
+    }
+    let lower_url = std.text.ascii_lower_str(url)
+    let lower_base = std.text.ascii_lower_str(base)
+    for pair in aliases {
+        let dep_l = std.text.ascii_lower_str(pair.0)
+        if lower_base == dep_l || lower_url.contains(dep_l) {
+            push_keys_for_name(pair.1, name_to_keys, mut out)
+        }
+    }
+    out
+}
+
+/// Computes topological fix order using git URL basename matching and optional explicit aliases.
+pub fn compute_fix_order_with_aliases(
+    repos: [RepoEdgeInput],
+    pkg_names: Map<str, str>,
+    aliases: [(str, str)],
+) -> (Vec<FixOrderEntry>, bool) needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    let by_key: Map<str, RepoEdgeInput> = Map.new()
+    let name_to_keys: Map<str, Vec<str>> = Map.new()
+    for r in repos {
+        let k = transfusion.util.canonicalize_or(r.path)
+        keys.push(k.clone())
+        by_key.insert(k.clone(), r.clone())
+        name_to_keys.push_entry(r.repo.clone(), k.clone())
+        let pkg_opt: Option<str> = if (pkg_names.get_view(k)) is .Some(p) { Option.Some(p.to_owned()) } else { pkg_names.get_cloned(r.repo) }
+        if (pkg_opt) is .Some(pkg) {
+            name_to_keys.push_entry(pkg, k.clone())
+        }
+    }
+
+    let key_set: Set<str> = Set.new()
+    let deps_of: Map<str, Set<str>> = Map.new()
+    let dependents_of: Map<str, Set<str>> = Map.new()
+    for k in keys {
+        let _ = key_set.insert(k.clone())
+        deps_of.insert(k.clone(), Set.new())
+        dependents_of.insert(k.clone(), Set.new())
+    }
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let r = repos[i]
+        let targets: Vec<str> = []
+        for dep in r.deps {
+            if (name_to_keys.get_view(dep)) is .Some(ts) {
+                for t in ts { targets.push(t.clone()) }
+            }
+        }
+        for url in r.git_deps {
+            for t in match_git_targets(url, name_to_keys, aliases) { targets.push(t.clone()) }
+        }
+        for p in r.path_deps {
+            let resolved = if std.path.is_abs(p) { p.clone() } else { std.path.join(r.path, p) }
+            targets.push(transfusion.util.canonicalize_or(resolved))
+        }
+        for target in targets {
+            if target != k && key_set.contains(target) {
+                let di = deps_of.ensure(k.clone(), Set.new())
+                deps_of.with_value_mut(di, { ds => let _ = ds.insert(target.clone()) })
+                let ci = dependents_of.ensure(target.clone(), Set.new())
+                dependents_of.with_value_mut(ci, { cs => let _ = cs.insert(k.clone()) })
+            }
+        }
+    }
+
+    let in_deg: Map<str, u64> = Map.new()
+    let remaining: Set<str> = Set.new()
+    for k in keys {
+        let d: u64 = if (deps_of.get_view(k)) is .Some(ds) { ds.len() } else { 0 }
+        in_deg.insert(k.clone(), d)
+        let _ = remaining.insert(k.clone())
+    }
+
+    let ordered: Vec<FixOrderEntry> = []
+    let has_cycle = false
+    while remaining.len() > 0 {
+        let ready: Vec<str> = []
+        for k in remaining.items_view() {
+            if (in_deg.get_cloned(k) ?? 0) == 0 { ready.push(k.clone()) }
+        }
+        if ready.len() == 0 {
+            has_cycle = true
+            for k in remaining.items_view() { ready.push(k.clone()) }
+        }
+        ready.sort_by_key({ k =>
+            let dn: u64 = if (dependents_of.get_view(k)) is .Some(cs) { cs.len() } else { 0 }
+            let en: u64 = if (by_key.get_view(k)) is .Some(rv) { rv.error_count } else { 0 }
+            let nm: str = if (by_key.get_view(k)) is .Some(rv) { rv.repo.clone() } else { "" }
+            let p1 = ""; std.text.push_u64_pad_start(mut p1, std.u64.MAX - dn, 20, std.text.Char('0'))
+            let p2 = ""; std.text.push_u64_pad_start(mut p2, std.u64.MAX - en, 20, std.text.Char('0'))
+            "${p1}\0${p2}\0${nm}\0${k}"
+        })
+        let pick = ready[0]
+        let _ = remaining.remove(pick)
+        if (dependents_of.get_view(pick)) is .Some(cs) {
+            for child in cs.items_view() {
+                if (in_deg.index_of_opt(child)) is .Some(di) {
+                    in_deg.with_value_mut(di, { deg => if deg > 0 { deg -= 1 } })
+                }
+            }
+        }
+        if (by_key.get_view(pick)) is .Some(r) {
+            let deps_list: Vec<str> = []
+            if (deps_of.get_view(pick)) is .Some(ds) {
+                for d in ds.items_view() { deps_list.push(d.clone()) }
+            }
+            deps_list.sort()
+            let down: u64 = if (dependents_of.get_view(pick)) is .Some(cs) { cs.len() } else { 0 }
+            ordered.push(FixOrderEntry {
+                repo: r.repo.clone(),
+                path: r.path.clone(),
+                error_count: r.error_count,
+                downstream_dependents: down,
+                depends_on: deps_list,
+            })
+        }
+    }
+    (ordered, has_cycle)
+}

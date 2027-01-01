@@ -1,0 +1,59 @@
+namespace transfusion.json_strict
+
+test "json_strict_accepts_order_insensitive_and_exact_numbers" {
+    let a = parse_strict_json("{\"b\": 1.0, \"a\": [1e0, 100e-2, -0.0, 1e9999999999999999999999999999]}")?
+    let b = parse_strict_json("{\"a\": [1, 1.00, 0, 10e9999999999999999999999999998], \"b\": 1e0}")?
+    assert canonical_eq(a, b)
+}
+
+test "json_strict_rejects_duplicate_keys" {
+    let r: Result<JsonTree, JsonError> = try parse_strict_json("{\"a\": 1, \"a\": 2}")
+    assert (r) is Result.Err(_)
+    let nested: Result<JsonTree, JsonError> = try parse_strict_json("{\"x\": {\"k\": 1, \"k\": 1}}")
+    assert (nested) is Result.Err(_)
+}
+
+test "json_strict_rejects_trailing_and_leading_zeros" {
+    let r1: Result<JsonTree, JsonError> = try parse_strict_json("{} trailing")
+    assert (r1) is Result.Err(_)
+    let r2: Result<JsonTree, JsonError> = try parse_strict_json("01")
+    assert (r2) is Result.Err(_)
+    let r3: Result<JsonTree, JsonError> = try parse_strict_json("-01")
+    assert (r3) is Result.Err(_)
+    let r4: Result<JsonTree, JsonError> = try parse_strict_json("1.")
+    assert (r4) is Result.Err(_)
+    let r5: Result<JsonTree, JsonError> = try parse_strict_json("1e")
+    assert (r5) is Result.Err(_)
+}
+
+test "json_strict_string_escapes_and_surrogates" {
+    let a = parse_strict_json("\"hi\\n\\u0041\\uD83D\\uDE00\"")?
+    match a.nodes[a.root] {
+        .Str { value } => assert value == "hi\nA\u{1F600}"
+        _ => assert false
+    }
+    let lone: Result<JsonTree, JsonError> = try parse_strict_json("\"\\uD800\"")
+    assert (lone) is Result.Err(_)
+    let ctrl: Result<JsonTree, JsonError> = try parse_strict_json("\"a\tb\"")
+    assert (ctrl) is Result.Err(_)
+}
+
+test "json_strict_number_canonicalization_edge_cases" {
+    assert canonicalize_number("0") == "0"
+    assert canonicalize_number("-0.000e+99") == "0"
+    assert canonicalize_number("1200") == "12e2"
+    assert canonicalize_number("0.00120") == "12e-4"
+    assert canonicalize_number("-1.50E+02") == "-15e1"
+}
+
+test "json_strict_object_get_unsigned_zero" {
+    let t = parse_strict_json("{\"warnings\": 0, \"errors\": 0}")?
+    assert (object_get_unsigned_zero(t, "warnings")) is Result.Ok(true)
+    assert (object_get_unsigned_zero(t, "errors")) is Result.Ok(true)
+    let neg_zero = parse_strict_json("{\"warnings\": -0}")?
+    assert (object_get_unsigned_zero(neg_zero, "warnings")) is Result.Ok(true)
+    let neg = parse_strict_json("{\"warnings\": -1}")?
+    assert (object_get_unsigned_zero(neg, "warnings")) is Result.Err(_)
+    let nz = parse_strict_json("{\"errors\": 2}")?
+    assert (object_get_unsigned_zero(nz, "errors")) is Result.Ok(false)
+}
